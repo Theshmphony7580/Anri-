@@ -1,14 +1,14 @@
-"""Dense embedding engines supporting local Hugging Face models and Google Gemini API.
+"""Dense embedding engines supporting Jina AI API and Google Gemini API.
 
-Defaults to local execution using Hugging Face's `BAAI/bge-small-en-v1.5` via `sentence-transformers`
-(384 dimensions, normalized for cosine similarity).
+Defaults to Jina AI (`jina-embeddings-v5-text-small`, 1024 dimensions, normalized for cosine similarity)
+with task-specific `retrieval.query` / `retrieval.passage` adapters.
 """
 
-import hashlib
 import logging
 import math
 import threading
-from typing import List, Optional
+import time
+from typing import Any, Dict, List, Optional
 
 import httpx
 
@@ -20,158 +20,144 @@ _GLOBAL_EMBEDDER = None
 _EMBEDDER_LOCK = threading.RLock()
 
 
-class HuggingFaceEmbedder:
-    """Local dense embedding model using Hugging Face sentence-transformers."""
+class JinaEmbedder:
+    """Dense embedding client backed by Jina AI's `/v1/embeddings` endpoint."""
 
-    _shared_model = None
-    _shared_model_name: Optional[str] = None
-    _shared_device: Optional[str] = None
-    _lock = threading.RLock()
+    _BATCH_SIZE = 64
+    _RETRYABLE_STATUS = {429, 500, 502, 503, 504}
 
     def __init__(
         self,
-        model_name: Optional[str] = None,
-        device: Optional[str] = None,
+        api_key: Optional[str] = None,
+        model: Optional[str] = None,
         vector_dim: Optional[int] = None,
+        base_url: Optional[str] = None,
+        timeout: Optional[float] = None,
     ):
         settings = get_settings()
-        self.model_name = model_name or settings.LOCAL_EMBEDDING_MODEL
-        self.device = device or settings.EMBEDDING_DEVICE
-        self.vector_dim = vector_dim or settings.EMBEDDING_DIM
-        self._model = None
+        self.api_key = (api_key if api_key is not None else settings.JINA_API_KEY) or ""
+        self.model = model or settings.JINA_EMBEDDING_MODEL
+        self.vector_dim = vector_dim or settings.JINA_EMBEDDING_DIM
+        self.base_url = (base_url or settings.JINA_API_BASE_URL).rstrip("/")
+        self.timeout = timeout or settings.JINA_TIMEOUT_SECONDS
+        self._client_lock = threading.RLock()
+        self._client: Optional[httpx.Client] = None
 
-    def _load_model(self):
-        """Load and cache the SentenceTransformer model once across the process."""
-        with HuggingFaceEmbedder._lock:
-            if (
-                HuggingFaceEmbedder._shared_model is None
-                or HuggingFaceEmbedder._shared_model_name != self.model_name
-                or HuggingFaceEmbedder._shared_device != self.device
-            ):
-                try:
-                    target_device = self.device
-                    if target_device.startswith("cuda"):
-                        try:
-                            import torch
-                            if not torch.cuda.is_available():
-                                print("[HuggingFaceEmbedder] CUDA requested but torch.cuda.is_available() is False. Falling back to 'cpu'.")
-                                target_device = "cpu"
-                            else:
-                                gpu_name = torch.cuda.get_device_name(0)
-                                print(f"[HuggingFaceEmbedder] GPU detected: {gpu_name} ({target_device})")
-                        except Exception as torch_err:
-                            print(f"[HuggingFaceEmbedder] PyTorch CUDA check failed ({torch_err}). Falling back to 'cpu'.")
-                            target_device = "cpu"
+    def _get_client(self) -> httpx.Client:
+        """Return a pooled httpx client reused across embedding requests."""
+        with self._client_lock:
+            if self._client is None or self._client.is_closed:
+                self._client = httpx.Client(timeout=self.timeout)
+            return self._client
 
-                    from sentence_transformers import SentenceTransformer
-                    print(f"[HuggingFaceEmbedder] Loading local embedding model '{self.model_name}' onto {target_device}...")
-                    try:
-                        # Fast offline load without checking Hugging Face remote repository
-                        HuggingFaceEmbedder._shared_model = SentenceTransformer(
-                            self.model_name, device=target_device, local_files_only=True
-                        )
-                    except Exception:
-                        HuggingFaceEmbedder._shared_model = SentenceTransformer(
-                            self.model_name, device=target_device
-                        )
-                    HuggingFaceEmbedder._shared_model_name = self.model_name
-                    HuggingFaceEmbedder._shared_device = target_device
-                    self.device = target_device
-                    print(f"[HuggingFaceEmbedder] Model '{self.model_name}' successfully loaded into memory on {target_device}.")
-                except ImportError as err:
-                    settings = get_settings()
-                    if not settings.ALLOW_MOCK_FALLBACK:
-                        raise RuntimeError(
-                            "[HuggingFaceEmbedder] 'sentence-transformers' is not installed and ALLOW_MOCK_FALLBACK=False."
-                        ) from err
-                    logger.warning(
-                        "[HuggingFaceEmbedder] 'sentence-transformers' not installed. "
-                        "ALLOW_MOCK_FALLBACK=True: Falling back to deterministic mock embedding."
-                    )
-                    HuggingFaceEmbedder._shared_model = False
-                    HuggingFaceEmbedder._shared_model_name = self.model_name
-                    HuggingFaceEmbedder._shared_device = target_device
-                except Exception as e:
-                    settings = get_settings()
-                    if not settings.ALLOW_MOCK_FALLBACK:
-                        raise RuntimeError(
-                            f"[HuggingFaceEmbedder] Fatal: Failed to load '{self.model_name}' on {target_device}: {e}. "
-                            "ALLOW_MOCK_FALLBACK is False."
-                        ) from e
-                    logger.warning(
-                        f"[HuggingFaceEmbedder] Failed to load '{self.model_name}' ({e}). "
-                        "ALLOW_MOCK_FALLBACK=True: Falling back to deterministic mock embedding."
-                    )
-                    HuggingFaceEmbedder._shared_model = False
-                    HuggingFaceEmbedder._shared_model_name = self.model_name
-                    HuggingFaceEmbedder._shared_device = target_device
-
-            self._model = HuggingFaceEmbedder._shared_model
-            return self._model
-
-    def warmup(self):
-        """Eagerly load model into memory and perform a dummy encoding to warm up execution paths."""
-        model = self._load_model()
-        if model:
-            try:
-                model.encode(["system warmup query"], normalize_embeddings=True, show_progress_bar=False)
-            except Exception as e:
-                logger.warning(f"[HuggingFaceEmbedder] Warmup error ({e})")
+    def warmup(self) -> None:
+        """No-op for cloud API embeddings; kept for interface compatibility."""
+        return None
 
     def embed_text(self, text: str, is_query: bool = False) -> List[float]:
-        """Generate 384-dim normalized embedding for a single text."""
+        """Generate a normalized embedding vector for a single query or passage."""
         return self.embed_batch([text], is_query=is_query)[0]
 
     def embed_batch(self, texts: List[str], is_query: bool = False) -> List[List[float]]:
-        """Generate embeddings for multiple texts."""
+        """Generate embeddings for multiple texts via Jina AI Embeddings API."""
         if not texts:
             return []
 
-        settings = get_settings()
-        model = self._load_model()
-        if model:
-            try:
-                # BGE recommendation: prepend retrieval instruction to query for optimal ranking
-                prepared_texts = texts
-                if is_query and "bge" in self.model_name.lower():
-                    prefix = "Represent this sentence for searching relevant passages: "
-                    prepared_texts = [f"{prefix}{t}" for t in texts]
-
-                embeddings = model.encode(
-                    prepared_texts,
-                    normalize_embeddings=True,
-                    show_progress_bar=False,
-                )
-                return [arr.tolist() for arr in embeddings]
-            except Exception as e:
-                if not settings.ALLOW_MOCK_FALLBACK:
-                    raise RuntimeError(f"[HuggingFaceEmbedder] Batch embedding inference error: {e}") from e
-                logger.warning(f"[HuggingFaceEmbedder] Local inference error ({e}). ALLOW_MOCK_FALLBACK=True: Falling back to mock.")
-
-        if not settings.ALLOW_MOCK_FALLBACK:
-            raise RuntimeError(
-                f"[HuggingFaceEmbedder] Model '{self.model_name}' is unavailable and ALLOW_MOCK_FALLBACK=False."
+        api_key = self.api_key.strip()
+        if not api_key:
+            raise ValueError(
+                "[JinaEmbedder] JINA_API_KEY is not configured. Set JINA_API_KEY in .env to generate embeddings."
             )
 
-        # Offline / deterministic fallback when mock is explicitly allowed
-        return [self._generate_mock_embedding(t) for t in texts]
+        all_vectors: List[List[float]] = []
+        try:
+            for start in range(0, len(texts), self._BATCH_SIZE):
+                batch = texts[start : start + self._BATCH_SIZE]
+                all_vectors.extend(self._call_jina_batch(batch, is_query=is_query, api_key=api_key))
+            return all_vectors
+        except Exception as e:
+            raise RuntimeError(f"[JinaEmbedder] Embedding API call failed: {e}") from e
 
-    def _generate_mock_embedding(self, text: str) -> List[float]:
-        """Deterministic 384-dimensional normalized unit vector generated from SHA-256 hash."""
-        seed = hashlib.sha256(text.encode("utf-8")).digest()
-        raw_values = []
-        for i in range(self.vector_dim):
-            byte_val = seed[i % len(seed)]
-            val = ((byte_val + i * 17) % 100) / 100.0 - 0.5
-            raw_values.append(val)
+    def _build_payload(self, texts: List[str], is_query: bool) -> Dict[str, Any]:
+        """Construct request payload matching the selected Jina embedding model family."""
+        model_lower = self.model.lower()
+        payload: Dict[str, Any] = {
+            "model": self.model,
+            "input": texts,
+            "embedding_type": "float",
+            "truncate": True,
+        }
 
-        # Normalize to unit length for Cosine metric
-        norm = math.sqrt(sum(v * v for v in raw_values)) or 1.0
-        return [v / norm for v in raw_values]
+        if "v4" not in model_lower:
+            payload["normalized"] = True
+
+        if "v2" not in model_lower and "clip-v1" not in model_lower:
+            if "code-embeddings" in model_lower:
+                payload["task"] = "nl2code.query" if is_query else "nl2code.passage"
+            else:
+                payload["task"] = "retrieval.query" if is_query else "retrieval.passage"
+
+            if self.vector_dim and "clip-v1" not in model_lower:
+                payload["dimensions"] = self.vector_dim
+
+        return payload
+
+    def _call_jina_batch(self, texts: List[str], is_query: bool, api_key: str) -> List[List[float]]:
+        """Invoke Jina `/v1/embeddings` with bounded retries and strict vector validation."""
+        url = f"{self.base_url}/embeddings"
+        headers = {
+            "Authorization": f"Bearer {api_key}",
+            "Content-Type": "application/json",
+        }
+        payload = self._build_payload(texts, is_query=is_query)
+        client = self._get_client()
+
+        last_err: Optional[Exception] = None
+        for attempt in range(3):
+            try:
+                response = client.post(url, headers=headers, json=payload)
+                if response.status_code in self._RETRYABLE_STATUS and attempt < 2:
+                    retry_after = float(response.headers.get("retry-after", 1.0 * (attempt + 1)))
+                    time.sleep(min(retry_after, 5.0))
+                    continue
+                response.raise_for_status()
+                body = response.json()
+                return self._extract_validated_vectors(body, expected_count=len(texts))
+            except (httpx.TimeoutException, httpx.TransportError) as err:
+                last_err = err
+                if attempt < 2:
+                    time.sleep(1.0 * (attempt + 1))
+                    continue
+                raise
+            except httpx.HTTPStatusError as err:
+                detail = err.response.text[:300] if err.response is not None else str(err)
+                raise RuntimeError(f"HTTP {err.response.status_code}: {detail}") from err
+
+        raise RuntimeError(str(last_err or "Jina embeddings request failed"))
+
+    def _extract_validated_vectors(self, body: Dict[str, Any], expected_count: int) -> List[List[float]]:
+        """Sort embedding results by index and verify dimension and finiteness."""
+        items = body.get("data", [])
+        if len(items) != expected_count:
+            raise ValueError(f"Expected {expected_count} embeddings from Jina API, got {len(items)}.")
+
+        sorted_items = sorted(items, key=lambda item: int(item.get("index", 0)))
+        vectors: List[List[float]] = []
+        for idx, item in enumerate(sorted_items):
+            if int(item.get("index", idx)) != idx:
+                raise ValueError(f"Malformed embedding indices returned by Jina API: {item.get('index')} != {idx}.")
+            vec = item.get("embedding")
+            if not isinstance(vec, list) or len(vec) != self.vector_dim:
+                actual = len(vec) if isinstance(vec, list) else type(vec).__name__
+                raise ValueError(f"Jina embedding dimension mismatch: expected {self.vector_dim}, got {actual}.")
+            if not all(isinstance(v, (int, float)) and math.isfinite(float(v)) for v in vec):
+                raise ValueError("Jina API returned non-finite embedding values.")
+            vectors.append([float(v) for v in vec])
+        return vectors
 
 
 class GeminiEmbedder:
-    """Generates dense vector embeddings using Google Gemini API with offline test fallback."""
+    """Generates dense vector embeddings using Google Gemini API."""
 
     def __init__(
         self,
@@ -186,7 +172,7 @@ class GeminiEmbedder:
         self.base_url = "https://generativelanguage.googleapis.com/v1beta"
 
     def embed_text(self, text: str, is_query: bool = False) -> List[float]:
-        """Generate 384-dim embedding for a single text chunk."""
+        """Generate embedding for a single text chunk."""
         return self.embed_batch([text])[0]
 
     def embed_batch(self, texts: List[str], is_query: bool = False) -> List[List[float]]:
@@ -194,24 +180,13 @@ class GeminiEmbedder:
         if not texts:
             return []
 
-        settings = get_settings()
-        if not self.api_key:
-            if not settings.ALLOW_MOCK_FALLBACK:
-                raise ValueError(
-                    "[GeminiEmbedder] GEMINI_API_KEY is not configured and ALLOW_MOCK_FALLBACK=False. "
-                    "Cannot generate embeddings."
-                )
-            logger.warning("[GeminiEmbedder] No API key; using deterministic mock embeddings (ALLOW_MOCK_FALLBACK=True).")
-            return [self._generate_mock_embedding(t) for t in texts]
+        if not (self.api_key or "").strip():
+            raise ValueError("[GeminiEmbedder] GEMINI_API_KEY is not configured. Cannot generate embeddings.")
 
         try:
             return self._call_gemini_batch(texts)
         except Exception as e:
-            if not settings.ALLOW_MOCK_FALLBACK:
-                raise RuntimeError(f"[GeminiEmbedder] Live API call failed: {e}. ALLOW_MOCK_FALLBACK=False.") from e
-            logger.warning(f"[GeminiEmbedder] Live API call failed ({e}). ALLOW_MOCK_FALLBACK=True: falling back to mock.")
-
-        return [self._generate_mock_embedding(t) for t in texts]
+            raise RuntimeError(f"[GeminiEmbedder] Live API call failed: {e}.") from e
 
     def _call_gemini_batch(self, texts: List[str]) -> List[List[float]]:
         """Call Google Gemini batchEmbedContents endpoint via httpx using secure HTTP headers."""
@@ -238,18 +213,6 @@ class GeminiEmbedder:
             embeddings_data = data.get("embeddings", [])
             return [item["values"] for item in embeddings_data]
 
-    def _generate_mock_embedding(self, text: str) -> List[float]:
-        """Deterministic 384-dimensional normalized unit vector generated from SHA-256 hash."""
-        seed = hashlib.sha256(text.encode("utf-8")).digest()
-        raw_values = []
-        for i in range(self.vector_dim):
-            byte_val = seed[i % len(seed)]
-            val = ((byte_val + i * 17) % 100) / 100.0 - 0.5
-            raw_values.append(val)
-
-        norm = math.sqrt(sum(v * v for v in raw_values)) or 1.0
-        return [v / norm for v in raw_values]
-
 
 def get_embedder():
     """Return the thread-safe singleton instance of the configured embedding provider."""
@@ -259,12 +222,13 @@ def get_embedder():
             if _GLOBAL_EMBEDDER is None:
                 settings = get_settings()
                 provider = settings.EMBEDDING_PROVIDER.lower()
-                if provider == "gemini":
+                if provider == "jina":
+                    _GLOBAL_EMBEDDER = JinaEmbedder()
+                elif provider == "gemini":
                     _GLOBAL_EMBEDDER = GeminiEmbedder()
                 else:
-                    _GLOBAL_EMBEDDER = HuggingFaceEmbedder()
+                    raise ValueError(
+                        f"Unsupported EMBEDDING_PROVIDER '{settings.EMBEDDING_PROVIDER}'. "
+                        "Supported providers: 'jina', 'gemini'."
+                    )
     return _GLOBAL_EMBEDDER
-
-
-# Backward-compatible alias
-LocalEmbedder = HuggingFaceEmbedder

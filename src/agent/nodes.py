@@ -16,7 +16,7 @@ from langgraph.config import get_stream_writer
 from schemas import DocumentChunk
 from config import get_settings
 from storage.vector_store import QdrantVectorStore, get_vector_store
-from ingestion.embeddings import HuggingFaceEmbedder, GeminiEmbedder, get_embedder
+from ingestion.embeddings import get_embedder
 from agent.state import RAGState
 from agent.prompts import (
     TRIAGE_SYSTEM_PROMPT,

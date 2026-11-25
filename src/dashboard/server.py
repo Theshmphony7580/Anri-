@@ -44,28 +44,28 @@ from agent.state import RAGState
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
-    """Eagerly load and warm up vector store, embedding model, reranker, and LangGraph workflow at startup."""
-    print("\n[Server Lifespan] Preloading and warming up local ML models and LangGraph state machine into RAM...")
-    
+    """Initialize vector store, configured embedding/reranker clients, and LangGraph workflow at startup."""
+    settings = get_settings()
+    emb_provider = settings.EMBEDDING_PROVIDER.lower()
+    rr_provider = getattr(settings, "RERANKER_PROVIDER", "jina").lower()
+    print("\n[Server Lifespan] Initializing vector store, retrieval providers, and LangGraph state machine...")
+
     # 1. Thread-safe Qdrant vector store
     get_vector_store()
 
-    # 2. Dense embedding model (BGE-base)
+    # 2. Dense embedding provider
     embedder = get_embedder()
-    if hasattr(embedder, "warmup"):
-        embedder.warmup()
+    print(f"[Server Lifespan] Embedding provider ready: {emb_provider.upper()} ({getattr(embedder, 'model', 'default')})")
 
-    # 3. Cross-encoder reranker (BGE-reranker)
-    settings = get_settings()
+    # 3. Reranker provider
     if getattr(settings, "USE_RERANKER", True):
         reranker = get_reranker()
-        if hasattr(reranker, "warmup"):
-            reranker.warmup()
+        print(f"[Server Lifespan] Reranker provider ready: {rr_provider.upper()} ({getattr(reranker, 'model_name', 'default')})")
 
     # 4. Compiled LangGraph StateMachine
     get_rag_graph()
 
-    print("[Server Lifespan] All models and LangGraph state machine preloaded into RAM. Zero query-time loading latency!\n")
+    print("[Server Lifespan] Initialization complete. Ready to serve queries!\n")
     yield
 
 
@@ -115,21 +115,38 @@ def get_system_stats() -> Dict[str, Any]:
     # Count files in data directory
     data_files = [f for f in DATA_DIR.iterdir() if f.is_file() and not f.name.startswith(".")]
 
+    emb_provider = settings.EMBEDDING_PROVIDER.lower()
+    if emb_provider == "jina":
+        emb_model = settings.JINA_EMBEDDING_MODEL
+    elif emb_provider == "gemini":
+        emb_model = settings.GEMINI_EMBEDDING_MODEL
+    else:
+        raise ValueError(f"Unsupported EMBEDDING_PROVIDER '{settings.EMBEDDING_PROVIDER}'.")
+    emb_device = "api"
+
+    reranker = get_reranker()
+    rr_provider = getattr(reranker, "provider", getattr(settings, "RERANKER_PROVIDER", "jina")).lower()
+    rr_model = getattr(reranker, "model_name", settings.JINA_RERANKER_MODEL)
+    rr_device = "api"
+
     return {
         "total_documents": len(data_files),
         "total_vectors": total_vectors,
         "vector_dim": vector_store.vector_dim,
         "distance_metric": "Cosine",
         "collection_name": vector_store.collection_name,
-        "qdrant_path": str(settings.QDRANT_PATH),
+        "qdrant_path": "cloud" if vector_store.is_remote else str(settings.QDRANT_PATH),
         "embedding_provider": settings.EMBEDDING_PROVIDER,
-        "embedding_model": settings.LOCAL_EMBEDDING_MODEL,
-        "embedding_device": settings.EMBEDDING_DEVICE,
+        "embedding_model": emb_model,
+        "embedding_device": emb_device,
         "use_reranker": getattr(settings, "USE_RERANKER", True),
-        "reranker_model": getattr(get_reranker(), "model_name", getattr(settings, "RERANKER_MODEL", "ms-marco-MiniLM-L-12-v2")),
-        "reranker_device": getattr(get_reranker(), "device", getattr(settings, "RERANKER_DEVICE", "cpu")),
-        "reranker_provider": getattr(get_reranker(), "provider", getattr(settings, "RERANKER_PROVIDER", "flashrank")),
+        "reranker_model": rr_model,
+        "reranker_device": rr_device,
+        "reranker_provider": rr_provider,
         "rerank_candidates_k": getattr(settings, "RERANK_CANDIDATES_K", 15),
+        "vision_provider": getattr(settings, "VISION_PROVIDER", "jina"),
+        "vision_model": settings.JINA_OCR_MODEL if getattr(settings, "VISION_PROVIDER", "jina").lower() == "jina" else settings.GEMINI_MODEL,
+        "chunk_max_tokens": getattr(settings, "CHUNK_MAX_TOKENS", 650),
         "llm_provider": settings.LLM_PROVIDER,
         "llm_model": settings.GROQ_MODEL if settings.LLM_PROVIDER == "groq" else settings.GEMINI_MODEL,
         "confidence_threshold": settings.CONFIDENCE_THRESHOLD,

@@ -57,12 +57,11 @@ document.addEventListener("DOMContentLoaded", () => {
 
       statTotalDocs.textContent = data.total_documents || 0;
       statTotalVectors.textContent = (data.total_vectors || 0).toLocaleString();
-      const embDevice = (data.embedding_device || "cuda").toUpperCase();
-      statEmbedModel.textContent = `${data.embedding_model || "BAAI/bge-small-en-v1.5"} [${embDevice}]`;
+      const embDevice = (data.embedding_device || "api").toUpperCase();
+      statEmbedModel.textContent = `${data.embedding_model || "jina-embeddings-v5-text-small"} [${embDevice}]`;
       if (statRerankerModel) {
-        const isFlashRank = (data.reranker_provider || "").toLowerCase() === "flashrank";
-        const rrDevice = isFlashRank ? "ONNX" : (data.reranker_device || "cpu").toUpperCase();
-        statRerankerModel.textContent = `${data.reranker_model || "ms-marco-MiniLM-L-12-v2"} [${rrDevice}]`;
+        const rrDevice = (data.reranker_device || "api").toUpperCase();
+        statRerankerModel.textContent = `${data.reranker_model || "jina-reranker-v3.5"} [${rrDevice}]`;
       }
       statLlmModel.textContent = `${data.llm_provider.toUpperCase()} (${data.llm_model})`;
 

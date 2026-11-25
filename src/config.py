@@ -14,6 +14,7 @@ from pydantic_settings import BaseSettings, SettingsConfigDict
 
 ROOT_DIR = Path(__file__).resolve().parent.parent
 DEFAULT_QDRANT_PATH = str(ROOT_DIR / "qdrant_data")
+DEFAULT_PARSE_CACHE_DIR = str(ROOT_DIR / "cache" / "parsed")
 DEFAULT_ENV_FILE = str(ROOT_DIR / ".env")
 
 
@@ -34,30 +35,43 @@ class Settings(BaseSettings):
     GEMINI_EMBEDDING_MODEL: str = "gemini-embedding-001"
     GEMINI_EMBEDDING_DIM: int = 384
 
-    # --- Local Hugging Face Embedding Configuration ---
-    EMBEDDING_PROVIDER: str = "huggingface"
-    LOCAL_EMBEDDING_MODEL: str = "BAAI/bge-small-en-v1.5"
-    EMBEDDING_DIM: int = 384
-    EMBEDDING_DEVICE: str = "cuda"
+    # --- Jina AI Configuration ---
+    JINA_API_KEY: Optional[str] = None
+    JINA_API_BASE_URL: str = "https://api.jina.ai/v1"
+    JINA_EMBEDDING_MODEL: str = "jina-embeddings-v5-text-small"
+    JINA_EMBEDDING_DIM: int = 1024
+    JINA_RERANKER_MODEL: str = "jina-reranker-v3.5"
+    JINA_OCR_MODEL: str = "jina-ocr-v1"
+    JINA_VLM_MODEL: str = "jina-vlm"
+    JINA_TIMEOUT_SECONDS: float = 45.0
+
+    # --- Embedding Configuration ---
+    EMBEDDING_PROVIDER: str = "jina"
+
+    # --- Vision / OCR Configuration ---
+    VISION_PROVIDER: str = "jina"
+    ENABLE_PER_PAGE_OCR: bool = True
 
     # --- Qdrant Vector Database (Local Disk Default) ---
     QDRANT_PATH: str = DEFAULT_QDRANT_PATH
     QDRANT_URL: Optional[str] = None
     QDRANT_API_KEY: Optional[str] = None
-    QDRANT_COLLECTION_NAME: str = "knowledge_chunks"
+    QDRANT_COLLECTION_NAME: str = "knowledge_chunks_jina"
 
     # --- Reranker Configuration (Two-Stage Retrieval) ---
     USE_RERANKER: bool = True
-    RERANKER_PROVIDER: str = "flashrank"
-    RERANKER_MODEL: str = "ms-marco-MiniLM-L-12-v2"
+    RERANKER_PROVIDER: str = "jina"
     RERANK_CANDIDATES_K: int = 15
-    RERANKER_DEVICE: str = "cuda"
 
-    # --- Ingestion & RAG Tuning ---
+    # --- Ingestion, Chunking & Cache Tuning ---
     DO_OCR: bool = False
     DO_TABLE_STRUCTURE: bool = False
     FORCE_BACKEND_TEXT: bool = True
     GENERATE_PICTURE_IMAGES: bool = False
+    CHUNK_MAX_TOKENS: int = 650
+    CHUNK_OVERLAP_TOKENS: int = 80
+    ENABLE_PARSE_CACHE: bool = True
+    PARSE_CACHE_DIR: str = DEFAULT_PARSE_CACHE_DIR
     CONFIDENCE_THRESHOLD: float = 0.70
     RETRIEVAL_TOP_K: int = 5
     ALLOW_MOCK_FALLBACK: bool = False

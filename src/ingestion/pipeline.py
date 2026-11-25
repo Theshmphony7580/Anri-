@@ -4,7 +4,7 @@ from typing import Any, List, Optional
 from schemas import DocumentChunk
 from storage.vector_store import QdrantVectorStore, get_vector_store
 from ingestion.parser import DocumentParser, compute_file_sha256
-from ingestion.embeddings import HuggingFaceEmbedder, GeminiEmbedder, get_embedder
+from ingestion.embeddings import get_embedder
 from ingestion.vision import VLMVisionCaptioner
 
 
@@ -22,10 +22,10 @@ class IngestionPipeline:
     """
     End-to-end ingestion orchestrator:
     1. Deduplication via SHA-256
-    2. Structure-aware parsing via Docling
-    3. Metadata enrichment
-    4. Dense vector embedding via Gemini
-    5. Qdrant disk storage
+    2. Structure-aware parsing via Docling + per-page Jina OCR + hash cache
+    3. Heading-first, token-bounded chunking & metadata enrichment
+    4. Dense vector embedding via configured provider (Jina AI default)
+    5. Qdrant storage
     """
 
     def __init__(

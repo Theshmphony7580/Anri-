@@ -45,10 +45,16 @@ class QdrantVectorStore:
 
             settings = get_settings()
             self.collection_name = collection_name or settings.QDRANT_COLLECTION_NAME
-            if settings.EMBEDDING_PROVIDER.lower() == "gemini":
+            provider = settings.EMBEDDING_PROVIDER.lower()
+            if provider == "jina":
+                self.vector_dim = getattr(settings, "JINA_EMBEDDING_DIM", 1024)
+            elif provider == "gemini":
                 self.vector_dim = getattr(settings, "GEMINI_EMBEDDING_DIM", 384)
             else:
-                self.vector_dim = getattr(settings, "EMBEDDING_DIM", 384)
+                raise ValueError(
+                    f"Unsupported EMBEDDING_PROVIDER '{settings.EMBEDDING_PROVIDER}'. "
+                    "Supported providers: 'jina', 'gemini'."
+                )
 
             # Disk storage preferred over in-memory for persistent document RAG
             self.is_remote = bool(url or settings.QDRANT_URL)

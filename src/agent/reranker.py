@@ -1,17 +1,18 @@
-"""Local reranker using FlashRank with a cross-encoder fallback.
+"""Reranker subsystem backed by Jina AI Reranker API.
 
 Implements stage two of the retrieval pipeline:
 1. Receives candidate chunks from vector search (e.g., Top-15 from Qdrant).
-2. Deeply computes cross-attention relevance scores between the query and each chunk text.
+2. Computes listwise relevance scores between the query and each chunk text.
 3. Annotates each DocumentChunk metadata with `rerank_score`.
-4. Sorts descending and prunes to Top-N (e.g., Top-4).
+4. Sorts descending and prunes to Top-N (e.g., Top-5).
 """
 
 import logging
 import math
 import re
 import threading
-from typing import List, Optional
+import time
+from typing import Any, Dict, List, Optional
 
 import httpx
 
@@ -21,146 +22,71 @@ from config import get_settings
 logger = logging.getLogger(__name__)
 
 _RERANKER_LOCK = threading.RLock()
-_GLOBAL_RERANKER: Optional["LocalReranker"] = None
+_GLOBAL_RERANKER: Optional[Any] = None
 
 
-class LocalReranker:
-    """Thread-safe local reranker using the configured provider."""
+def _heuristic_rerank_chunks(
+    query: str,
+    chunks: List[DocumentChunk],
+    limit: int,
+) -> List[DocumentChunk]:
+    """Deterministic keyword-density reranker for offline / unit test resilience."""
+    query_words = [w.lower() for w in re.findall(r"\w+", query) if len(w) > 2]
+    if not query_words:
+        return chunks[:limit]
 
-    _instance: Optional["LocalReranker"] = None
-    _lock = threading.RLock()
+    scored_chunks = []
+    for c in chunks:
+        text_lower = c.text.lower()
+        term_hits = sum(text_lower.count(qw) for qw in query_words)
+        matched_unique = sum(1 for qw in query_words if qw in text_lower)
+        pseudo_score = (matched_unique * 1.5) + (min(term_hits, 10) * 0.2)
 
-    def __new__(cls, *args, **kwargs):
-        if not args and not kwargs:
-            with cls._lock:
-                if cls._instance is None:
-                    cls._instance = super().__new__(cls)
-                    cls._instance._initialized = False
-                return cls._instance
-        return super().__new__(cls)
+        if c.metadata is None:
+            c.metadata = {}
+        c.metadata["rerank_score"] = round(pseudo_score, 4)
+        scored_chunks.append(c)
+
+    scored_chunks.sort(
+        key=lambda c: (c.metadata or {}).get("rerank_score", 0.0),
+        reverse=True,
+    )
+    return scored_chunks[:limit]
+
+
+class JinaReranker:
+    """Thread-safe cloud reranker calling Jina AI's `/v1/rerank` endpoint."""
+
+    _BATCH_SIZE = 64
+    _RETRYABLE_STATUS = {429, 500, 502, 503, 504}
 
     def __init__(
         self,
+        api_key: Optional[str] = None,
         model_name: Optional[str] = None,
-        device: Optional[str] = None,
+        base_url: Optional[str] = None,
+        timeout: Optional[float] = None,
     ):
-        with self._lock:
-            if getattr(self, "_initialized", False):
-                return
+        settings = get_settings()
+        self.provider = "jina"
+        self.device = "api"
+        self.api_key = (api_key if api_key is not None else settings.JINA_API_KEY) or ""
+        self.model_name = model_name or getattr(settings, "JINA_RERANKER_MODEL", "jina-reranker-v3.5")
+        self.base_url = (base_url or settings.JINA_API_BASE_URL).rstrip("/")
+        self.timeout = timeout or settings.JINA_TIMEOUT_SECONDS
+        self._client_lock = threading.RLock()
+        self._client: Optional[httpx.Client] = None
 
-            settings = get_settings()
-            self.provider = getattr(settings, "RERANKER_PROVIDER", "flashrank").lower()
-            self.model_name = model_name or getattr(settings, "RERANKER_MODEL", "ms-marco-MiniLM-L-12-v2")
+    def _get_client(self) -> httpx.Client:
+        """Return a pooled httpx client reused across rerank requests."""
+        with self._client_lock:
+            if self._client is None or self._client.is_closed:
+                self._client = httpx.Client(timeout=self.timeout)
+            return self._client
 
-            # Provider-specific model normalization
-            if self.provider == "flashrank":
-                # FlashRank uses ONNX models (default: ms-marco-MiniLM-L-12-v2)
-                if "bge" in self.model_name.lower() or not self.model_name:
-                    self.model_name = "ms-marco-MiniLM-L-12-v2"
-                self.device = "cpu"
-            else:
-                if "bge-reranker-small" in self.model_name.lower():
-                    self.model_name = "cross-encoder/ms-marco-MiniLM-L-6-v2"
-                self.device = device or getattr(settings, "RERANKER_DEVICE", "cpu")
-
-            self._model = None
-            self._flashrank_model = None
-            self._initialized = True
-
-    def _load_model(self):
-        """Lazy-load the reranker model on first reranking request."""
-        if self._model is not None or self._flashrank_model is not None:
-            return self._model or self._flashrank_model
-
-        # Provider: FlashRank (ultra-lightweight ONNX runtime, immune to Windows pagefile limit)
-        if self.provider == "flashrank":
-            try:
-                from flashrank import Ranker
-                model_name = self.model_name
-                if "bge" in model_name.lower():
-                    model_name = "ms-marco-MiniLM-L-12-v2"
-                    self.model_name = model_name
-                print(f"[LocalReranker] Loading FlashRank ONNX model '{model_name}'...")
-                self._flashrank_model = Ranker(model_name=model_name)
-                print(f"[LocalReranker] FlashRank model '{model_name}' successfully loaded into memory (ONNX).")
-                return self._flashrank_model
-            except Exception as e:
-                print(f"[LocalReranker] FlashRank loading failed ({e}). Falling back to sentence-transformers...")
-
-        from sentence_transformers import CrossEncoder
-
-        target_device = self.device
-        if target_device.startswith("cuda"):
-            try:
-                import torch
-                if not torch.cuda.is_available():
-                    print("[LocalReranker] CUDA requested but torch.cuda.is_available() is False. Falling back to 'cpu'.")
-                    target_device = "cpu"
-                else:
-                    gpu_name = torch.cuda.get_device_name(0)
-                    print(f"[LocalReranker] GPU detected: {gpu_name} ({target_device})")
-            except Exception as torch_err:
-                print(f"[LocalReranker] PyTorch CUDA check failed ({torch_err}). Falling back to 'cpu'.")
-                target_device = "cpu"
-        self.device = target_device
-
-        try:
-            print(f"[LocalReranker] Loading cross-encoder model '{self.model_name}' onto {self.device}...")
-            try:
-                # Fast offline load without checking Hugging Face remote repository
-                self._model = CrossEncoder(self.model_name, device=self.device, local_files_only=True)
-            except Exception:
-                self._model = CrossEncoder(self.model_name, device=self.device)
-            print(f"[LocalReranker] Cross-encoder '{self.model_name}' successfully loaded into memory on {self.device}.")
-        except (MemoryError, OSError) as mem_err:
-            print(f"[LocalReranker] Memory/OS Error ({mem_err}): Insufficient commit memory/RAM for '{self.model_name}'.")
-            print("[LocalReranker] Auto-recovering: attempting FlashRank ONNX 'ms-marco-MiniLM-L-12-v2' (zero pagefile impact)...")
-            try:
-                from flashrank import Ranker
-                self._flashrank_model = Ranker(model_name="ms-marco-MiniLM-L-12-v2")
-                self.provider = "flashrank"
-                self.model_name = "ms-marco-MiniLM-L-12-v2"
-                print(f"[LocalReranker] Successfully recovered with FlashRank '{self.model_name}'.")
-                return self._flashrank_model
-            except Exception as fr_err:
-                print(f"[LocalReranker] FlashRank recovery failed ({fr_err}). Attempting lightweight 'cross-encoder/ms-marco-MiniLM-L-6-v2' (80 MB)...")
-                try:
-                    self.model_name = "cross-encoder/ms-marco-MiniLM-L-6-v2"
-                    try:
-                        self._model = CrossEncoder(self.model_name, device=self.device, local_files_only=True)
-                    except Exception:
-                        self._model = CrossEncoder(self.model_name, device=self.device)
-                    print(f"[LocalReranker] Cross-encoder '{self.model_name}' successfully loaded into memory.")
-                    return self._model
-                except Exception as fallback_err:
-                    print(f"[LocalReranker] Fallback reranker error: {fallback_err}. Falling back to heuristic.")
-                    self._model = False
-        except ImportError:
-            logger.warning("[LocalReranker] 'sentence-transformers' not available. Falling back to heuristic reranking.")
-            self._model = False
-        except Exception as e:
-            import traceback
-            print(f"[LocalReranker] ERROR loading model '{self.model_name}': {type(e).__name__} -> {repr(e)}")
-            traceback.print_exc()
-            logger.warning(f"[LocalReranker] Failed to load model '{self.model_name}' ({type(e).__name__}: {e}). Falling back to heuristic.")
-            self._model = False
-
-        return self._model
-
-    def warmup(self):
-        """Eagerly load model weights and execute dummy pair to warm up runtime."""
-        model = self._load_model()
-        if getattr(self, "_flashrank_model", None):
-            try:
-                from flashrank import RerankRequest
-                self._flashrank_model.rerank(RerankRequest(query="warmup", passages=[{"id": 0, "text": "passage"}]))
-            except Exception as e:
-                logger.warning(f"[LocalReranker] FlashRank warmup error ({e})")
-        elif model and not isinstance(model, bool):
-            try:
-                model.predict([["system warmup query", "system warmup passage"]])
-            except Exception as e:
-                logger.warning(f"[LocalReranker] Warmup error ({e})")
+    def warmup(self) -> None:
+        """No-op for cloud API reranking; kept for interface compatibility."""
+        return None
 
     def rerank(
         self,
@@ -168,95 +94,124 @@ class LocalReranker:
         chunks: List[DocumentChunk],
         top_n: Optional[int] = None,
     ) -> List[DocumentChunk]:
-        """Rescore candidate chunks against query and return top_n sorted descending."""
+        """Score candidate chunks via Jina `/v1/rerank` and return top_n sorted descending."""
         if not chunks or not query:
             return chunks
 
         settings = get_settings()
         limit = top_n if top_n is not None else settings.RETRIEVAL_TOP_K
+        api_key = self.api_key.strip()
 
-        # FlashRank inference path
-        if getattr(self, "_flashrank_model", None) or self.provider == "flashrank":
-            self._load_model()
-            if getattr(self, "_flashrank_model", None):
-                try:
-                    from flashrank import RerankRequest
-                    passages = [{"id": idx, "text": c.text} for idx, c in enumerate(chunks)]
-                    req = RerankRequest(query=query, passages=passages)
-                    ranked = self._flashrank_model.rerank(req)
-                    id_to_chunk = {idx: c for idx, c in enumerate(chunks)}
-                    sorted_chunks = []
-                    for item in ranked:
-                        c = id_to_chunk[item["id"]]
-                        if c.metadata is None:
-                            c.metadata = {}
-                        c.metadata["rerank_score"] = round(float(item["score"]), 4)
-                        sorted_chunks.append(c)
-                    return sorted_chunks[:limit]
-                except Exception as e:
-                    logger.warning(f"[LocalReranker] FlashRank inference failed ({e}). Falling back.")
+        if not api_key:
+            if settings.ALLOW_MOCK_FALLBACK:
+                logger.warning("[JinaReranker] No JINA_API_KEY; using heuristic rerank (ALLOW_MOCK_FALLBACK=True).")
+                return _heuristic_rerank_chunks(query, chunks, limit)
+            raise ValueError(
+                "[JinaReranker] JINA_API_KEY is not configured and ALLOW_MOCK_FALLBACK=False."
+            )
 
-        model = self._load_model()
-        if model and not isinstance(model, bool):
-            try:
-                pairs = [[query, c.text] for c in chunks]
-                raw_scores = model.predict(pairs)
+        try:
+            scored_pairs: List[tuple[int, float]] = []
+            for start in range(0, len(chunks), self._BATCH_SIZE):
+                batch = chunks[start : start + self._BATCH_SIZE]
+                batch_scores = self._call_jina_rerank(query=query, batch=batch, api_key=api_key)
+                for local_idx, score in batch_scores:
+                    scored_pairs.append((start + local_idx, score))
 
-                # Normalize and attach score to metadata
-                for idx, chunk in enumerate(chunks):
-                    score = float(raw_scores[idx])
-                    if chunk.metadata is None:
-                        chunk.metadata = {}
-                    chunk.metadata["rerank_score"] = round(score, 4)
+            for global_idx, score in scored_pairs:
+                chunk = chunks[global_idx]
+                if chunk.metadata is None:
+                    chunk.metadata = {}
+                chunk.metadata["rerank_score"] = round(score, 4)
 
-                sorted_chunks = sorted(
-                    chunks,
-                    key=lambda c: (c.metadata or {}).get("rerank_score", -999.0),
-                    reverse=True,
-                )
-                return sorted_chunks[:limit]
-            except Exception as e:
-                logger.warning(f"[LocalReranker] Inference failed ({e}). Falling back to heuristic.")
+            scored_pairs.sort(key=lambda item: item[1], reverse=True)
+            return [chunks[idx] for idx, _ in scored_pairs[:limit]]
+        except Exception as e:
+            if settings.ALLOW_MOCK_FALLBACK:
+                logger.warning(f"[JinaReranker] API call failed ({e}). ALLOW_MOCK_FALLBACK=True: using heuristic rerank.")
+                return _heuristic_rerank_chunks(query, chunks, limit)
+            raise RuntimeError(f"[JinaReranker] Rerank API call failed: {e}") from e
 
-        # Heuristic fallback if model weights fail to load or offline test mode
-        return self._heuristic_rerank(query, chunks, limit)
-
-    def _heuristic_rerank(
+    def _call_jina_rerank(
         self,
         query: str,
-        chunks: List[DocumentChunk],
-        limit: int,
-    ) -> List[DocumentChunk]:
-        """Deterministic keyword-density reranker for offline / unit test resilience."""
-        query_words = [w.lower() for w in re.findall(r"\w+", query) if len(w) > 2]
-        if not query_words:
-            return chunks[:limit]
+        batch: List[DocumentChunk],
+        api_key: str,
+    ) -> List[tuple[int, float]]:
+        """Invoke Jina `/v1/rerank` for up to 64 candidates and validate all result indices."""
+        url = f"{self.base_url}/rerank"
+        headers = {
+            "Authorization": f"Bearer {api_key}",
+            "Content-Type": "application/json",
+        }
+        payload: Dict[str, Any] = {
+            "model": self.model_name,
+            "query": query,
+            "documents": [c.text for c in batch],
+            "return_documents": False,
+        }
+        client = self._get_client()
 
-        scored_chunks = []
-        for c in chunks:
-            text_lower = c.text.lower()
-            term_hits = sum(text_lower.count(qw) for qw in query_words)
-            matched_unique = sum(1 for qw in query_words if qw in text_lower)
-            # Normalization into pseudo-logit scale
-            pseudo_score = (matched_unique * 1.5) + (min(term_hits, 10) * 0.2)
+        last_err: Optional[Exception] = None
+        for attempt in range(3):
+            try:
+                response = client.post(url, headers=headers, json=payload)
+                if response.status_code in self._RETRYABLE_STATUS and attempt < 2:
+                    retry_after = float(response.headers.get("retry-after", 1.0 * (attempt + 1)))
+                    time.sleep(min(retry_after, 5.0))
+                    continue
+                response.raise_for_status()
+                body = response.json()
+                return self._parse_validated_results(body, batch_size=len(batch))
+            except (httpx.TimeoutException, httpx.TransportError) as err:
+                last_err = err
+                if attempt < 2:
+                    time.sleep(1.0 * (attempt + 1))
+                    continue
+                raise
+            except httpx.HTTPStatusError as err:
+                detail = err.response.text[:300] if err.response is not None else str(err)
+                raise RuntimeError(f"HTTP {err.response.status_code}: {detail}") from err
 
-            if c.metadata is None:
-                c.metadata = {}
-            c.metadata["rerank_score"] = round(pseudo_score, 4)
-            scored_chunks.append(c)
+        raise RuntimeError(str(last_err or "Jina rerank request failed"))
 
-        scored_chunks.sort(
-            key=lambda c: (c.metadata or {}).get("rerank_score", 0.0),
-            reverse=True,
-        )
-        return scored_chunks[:limit]
+    def _parse_validated_results(self, body: Dict[str, Any], batch_size: int) -> List[tuple[int, float]]:
+        """Validate all returned index/score pairs before mutating chunk metadata."""
+        results = body.get("results")
+        if not isinstance(results, list) or not results:
+            raise ValueError("Jina rerank response missing non-empty 'results' list.")
+
+        seen_indices = set()
+        parsed: List[tuple[int, float]] = []
+        for item in results:
+            if not isinstance(item, dict):
+                raise ValueError("Invalid rerank result entry in Jina response.")
+            idx = item.get("index")
+            score = item.get("relevance_score")
+            if not isinstance(idx, int) or idx < 0 or idx >= batch_size:
+                raise ValueError(f"Out-of-range rerank index {idx} for batch size {batch_size}.")
+            if idx in seen_indices:
+                raise ValueError(f"Duplicate rerank index {idx} returned by Jina API.")
+            if not isinstance(score, (int, float)) or not math.isfinite(float(score)):
+                raise ValueError(f"Non-finite relevance_score {score} returned by Jina API.")
+            seen_indices.add(idx)
+            parsed.append((idx, float(score)))
+        return parsed
 
 
 def get_reranker():
-    """Return the thread-safe singleton local reranker."""
+    """Return the thread-safe singleton instance of the configured reranker."""
     global _GLOBAL_RERANKER
     if _GLOBAL_RERANKER is None:
         with _RERANKER_LOCK:
             if _GLOBAL_RERANKER is None:
-                _GLOBAL_RERANKER = LocalReranker()
+                settings = get_settings()
+                provider = getattr(settings, "RERANKER_PROVIDER", "jina").lower()
+                if provider == "jina":
+                    _GLOBAL_RERANKER = JinaReranker()
+                else:
+                    raise ValueError(
+                        f"Unsupported RERANKER_PROVIDER '{settings.RERANKER_PROVIDER}'. "
+                        "Only 'jina' is supported."
+                    )
     return _GLOBAL_RERANKER
