@@ -234,11 +234,16 @@ class QdrantVectorStore:
         self,
         doc_hash: str,
         collection_name: Optional[str] = None,
+        exclude_chunk_ids: Optional[List[str]] = None,
     ) -> None:
         """Purge all chunks associated with a specific doc_hash."""
-        target_collection = collection_name or self.collection_name
+        must_not = []
+        if exclude_chunk_ids:
+            must_not.append(
+                models.FieldCondition(key="chunk_id", match=models.MatchAny(any=exclude_chunk_ids))
+        )
         self.client.delete(
-            collection_name=target_collection,
+            collection_name=collection_name or self.collection_name,
             points_selector=models.FilterSelector(
                 filter=models.Filter(
                     must=[
@@ -246,7 +251,8 @@ class QdrantVectorStore:
                             key="doc_hash",
                             match=models.MatchValue(value=doc_hash),
                         )
-                    ]
+                    ],
+                    must_not=must_not or None,
                 )
             ),
             wait=True,
