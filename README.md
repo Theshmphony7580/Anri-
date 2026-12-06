@@ -3,17 +3,19 @@
 <div align="center">
   <h1>ANRI</h1>
   <p><strong>Enterprise Document RAG Agent</strong></p>
-  <p>Retrieve evidence. Refine the query. Answer with citations.</p>
+  <p>Retrieve evidence. Rerank with precision. Refine the query. Answer with citations.</p>
   <p>
     <a href="#installation--setup">Get started</a> ·
     <a href="#system-architecture">Architecture</a> ·
-    <a href="#rest-api-reference">API reference</a>
+    <a href="#environment-variables-reference">Configuration</a> ·
+    <a href="#rest-api-reference">API reference</a> ·
+    <a href="SYSTEM_DESIGN.md">System design</a>
   </p>
 </div>
 
 ---
 
-ANRI is a self-correcting Retrieval-Augmented Generation system built with **LangGraph**, **IBM Docling**, and **Qdrant**. Dense retrieval and reranking select document evidence before answer generation. The **Precision Observability Console** displays execution traces, latency, retrieval scores, and source metadata.
+ANRI is a self-correcting Retrieval-Augmented Generation system built with **LangGraph**, **IBM Docling**, **Jina AI**, and **Qdrant**. It pairs structure-aware local document parsing and hash-keyed parse caching with Jina AI cloud embeddings, listwise reranking, and per-page OCR, surfaced through a **Precision Observability Console** showing real-time node traces, latency, scores, and streamed answer tokens.
 
 ## Contents
 
@@ -22,97 +24,80 @@ ANRI is a self-correcting Retrieval-Augmented Generation system built with **Lan
 | [Installation & setup](#installation--setup) | [Key features](#key-features) · [Tech stack](#tech-stack) |
 | [Running the application](#running-the-application) | [System architecture](#system-architecture) · [Repository structure](#repository-structure) |
 | [Environment variables](#environment-variables-reference) | [Technical deep dive](#core-technical-deep-dive) · [REST API](#rest-api-reference) |
-| [Automated testing](#automated-testing) | [Troubleshooting](#troubleshooting-guide) · [License](#license) |
+| [Automated testing](#automated-testing) | [Deployment notes](#deployment-notes) · [Troubleshooting](#troubleshooting-guide) · [License](#license) |
 
 ## Key Features
 
-- **Self-correcting retrieval:** Intent routing, context grading, and up to two query rewrites before a grounded answer or refusal.
-- **Two-stage search:** Dense retrieval selects 15 candidates by default; FlashRank reranks them to the top 5. Local model execution is supported.
-- **Document ingestion:** Docling extracts structured text and chunks; optional Gemini Vision captions figures. SHA-256 checks skip duplicate documents.
-- **Flexible storage:** Use local Qdrant storage or a remote Qdrant server, including Qdrant Cloud.
-- **Execution visibility:** Inspect node timings, chunk metadata, retrieval scores, and streamed answer tokens in the dashboard. Startup warmup reduces model loading during queries.
+- **Self-correcting retrieval:** Intent triage (`direct` vs. `retrieval`), LLM evidence grading (`0.70` gate), and up to two query rewrites before grounded synthesis or truthful refusal.
+- **Two-stage Jina AI search:** Asymmetric `jina-embeddings-v5-text-small` (`1024`-dim, `retrieval.query` / `retrieval.passage`) retrieves `15` Qdrant candidates; listwise `jina-reranker-v3.5` prunes to the top `5`.
+- **Structure-aware ingestion & per-page OCR:** IBM Docling (`do_ocr=False`) parses layout, headings, and tables (`pypdf` / Markdown heading splitter strictly as fallback); only PDF pages without a text layer (`< 20` non-whitespace characters, skipping blank pages) are sent to `jina-ocr-v1`.
+- **Parse caching & deterministic chunking:** Raw parsed blocks are cached atomically under `cache/parsed/{doc_hash}.json`, merged along `section_path` boundaries, split to `650` tokens (`80`-token overlap), and assigned deterministic `{doc_hash}_{page_range}_{index:04d}` IDs.
+- **Flexible storage & safety:** Supports local disk Qdrant (`./qdrant_data`), in-memory (`:memory:`), or Qdrant Cloud (`QDRANT_URL`), with thread-safe `RLock` access and strict vector dimension protection.
+- **Real-time observability:** FastAPI + SSE streaming console (`/api/query/stream`) displaying circuit node execution, node latency, confidence gauge, cryptographic SHA-256 document ledger, and chunk inspection cards.
 
 ## Tech Stack
 
 | Layer | Technologies |
 | --- | --- |
-| **Core Runtime** | Python 3.12, `uv` package manager |
+| **Core Runtime** | Python `3.12` (`>=3.12,<3.13`), `uv`, `tiktoken` (`cl100k_base` token counting) |
 | **Agentic Orchestration** | LangGraph, LangChain Core |
-| **Vector Storage** | Qdrant: local disk, in-memory development, or remote server / Cloud |
-| **Embeddings** | Local Hugging Face `BAAI/bge-small-en-v1.5` (384-dim, CUDA/CPU) or Gemini REST embeddings |
-| **Reranking** | Local Cross-Encoder / FlashRank (`ms-marco-MiniLM-L-12-v2`, `BAAI/bge-reranker-base`) |
+| **Vector Storage** | Qdrant (`qdrant-client`: local disk, `:memory:`, or Qdrant Cloud) |
+| **Embeddings** | Jina AI `jina-embeddings-v5-text-small` (`1024`-dim via `/v1/embeddings`) or Gemini `gemini-embedding-001` |
+| **Reranking** | Jina AI `jina-reranker-v3.5` (listwise via `/v1/rerank`) |
 | **LLM Inference** | Groq REST API (`qwen/qwen3.8-27b`) & Google Gemini REST API (`gemini-3.6-flash`) |
-| **Document Ingestion** | IBM Docling (`HierarchicalChunker`), `pypdf`, Gemini Vision VLM |
-| **API & Dashboard** | FastAPI, Uvicorn, Vanilla CSS/JS SPA |
+| **Document Parsing & OCR** | IBM Docling (`HierarchicalChunker`), `pypdf`, `pypdfium2`, Jina `jina-ocr-v1` / `jina-vlm` (or Gemini Vision) |
+| **API & Dashboard** | FastAPI, Uvicorn, `httpx` (pooled clients), Vanilla CSS/JS SPA |
 
 ## System Architecture
 
-The diagrams describe the **current implementation**. The indexed corpus determines which documents ANRI can retrieve; Rust documentation is the current project corpus. Candidate counts and the relevance threshold are configurable.
+The diagrams below reflect the **current codebase** (see [SYSTEM_DESIGN.md](SYSTEM_DESIGN.md) for sequence diagrams and node-level contracts). Retrieval uses dense Cosine search followed by Jina reranking; sparse BM25 + reciprocal rank fusion is not part of the active runtime pipeline.
 
 ### 1. Query and self-correction flow
 
-Triage selects a direct conversational response or the retrieval pipeline. Low relevance triggers up to two rewrites; continued low relevance produces a refusal in the generate node.
+`triage_node` routes conversational queries to a direct response and technical queries to the two-stage retrieval loop. Low evidence sufficiency (`< 0.70`) triggers up to two query rewrites before generating a cited answer or refusal.
 
 ```mermaid
 flowchart TD
-    Input([User question]) --> Triage["Triage node<br/>Classify intent"]
-    Triage -->|Direct conversation| Direct["Direct generate node"]
-    Triage -->|Document research| Retrieve["Retrieve node<br/>Dense Qdrant search · top 15"]
-    Retrieve --> Rerank["Rerank node<br/>FlashRank by default · top 5"]
-    Rerank --> Grade["Grade node<br/>LLM context relevance score"]
-    Grade --> Gate{"Score meets threshold?<br/>Default: 0.70"}
-    Gate -->|Yes| Generate["Generate node<br/>Answer with source citations"]
-    Gate -->|No| Retry{"Fewer than 2 rewrites?"}
-    Retry -->|Yes| Rewrite["Rewrite node<br/>Reformulate query"]
+    Input(["User question"]) --> Triage["00 // Triage node (LLM JSON intent)"]
+    Triage -->|"intent == direct"| Direct["Direct generate node (confidence = 1.0)"]
+    Triage -->|"intent == retrieval"| Retrieve["01 // Retrieve node (Jina retrieval.query + Qdrant Top-15)"]
+    Retrieve --> Rerank["01.5 // Rerank node (Jina Reranker v3.5 -> Top-5)"]
+    Rerank --> Grade["02 // Grade node (LLM evidence score 0.00 - 1.00)"]
+    Grade --> Gate{"Confidence >= 0.70?"}
+    Gate -->|"Yes"| Generate["03 // Generate node (Answer with source citations)"]
+    Gate -->|"No and retries < 2"| Rewrite["Rewrite node (retry_count += 1)"]
     Rewrite --> Retrieve
-    Retry -->|No| Refuse["Generate node<br/>Return insufficient-evidence refusal"]
-    Direct --> Output([Final response])
+    Gate -->|"No and retries >= 2"| Refuse["03 // Generate node (Insufficient-evidence refusal)"]
+    Direct --> Output(["Final response"])
     Generate --> Output
     Refuse --> Output
-
-    classDef action fill:#eff6ff,stroke:#2563eb,color:#172554;
-    classDef decision fill:#fff7ed,stroke:#c2410c,color:#431407;
-    classDef terminal fill:#f0fdf4,stroke:#15803d,color:#14532d;
-    classDef refusal fill:#fff1f2,stroke:#be123c,color:#881337;
-    class Triage,Direct,Retrieve,Rerank,Grade,Rewrite,Generate action;
-    class Gate,Retry decision;
-    class Input,Output terminal;
-    class Refuse refusal;
 ```
-
-The two generate boxes show the answer and refusal branches of the same node. Disabling reranking skips model rescoring. The grade is an LLM relevance judgment, not a calibrated probability of answer correctness.
 
 ### 2. Document ingestion flow
 
-Duplicate documents are skipped unless force reindexing is requested. PDF picture extraction is disabled by default; standalone images use the vision path directly.
+Documents are deduplicated by SHA-256 and cached as pre-chunk blocks by content hash so re-chunking or re-embedding skips re-parsing and OCR calls.
 
 ```mermaid
 flowchart TD
-    Upload([Document or image]) --> Hash["Compute SHA-256"]
-    Hash --> Duplicate{"Already indexed?<br/>Unless force reindexing"}
-    Duplicate -->|Yes| Skip([Skip duplicate])
-    Duplicate -->|No| Type{"Standalone image?"}
-    Type -->|No| Parse["Docling parser<br/>OCR disabled"]
-    Parse --> Chunks["Hierarchical chunks<br/>Text and available tables"]
-    Parse -.->|Optional PDF picture extraction| Vision["Gemini Vision<br/>Figure descriptions"]
-    Type -->|Yes| Vision
-    Chunks --> Metadata["Chunks with source metadata<br/>doc_hash · page_numbers · section_path"]
-    Vision --> Metadata
-    Metadata --> Dense["Dense embeddings<br/>BGE by default · 384 dimensions"]
-    Dense --> Qdrant[("Qdrant<br/>Local or remote storage")]
-    Qdrant --> Done([Document indexed])
-
-    classDef action fill:#eff6ff,stroke:#2563eb,color:#172554;
-    classDef decision fill:#fff7ed,stroke:#c2410c,color:#431407;
-    classDef terminal fill:#f0fdf4,stroke:#15803d,color:#14532d;
-    classDef optional fill:#f5f3ff,stroke:#7c3aed,color:#3b0764;
-    class Hash,Parse,Chunks,Metadata,Dense action;
-    class Duplicate,Type decision;
-    class Upload,Skip,Done,Qdrant terminal;
-    class Vision optional;
+    Upload(["Document or image"]) --> Hash["Compute SHA-256 (doc_hash)"]
+    Hash --> Duplicate{"Already in Qdrant? (unless force_reindex)"}
+    Duplicate -->|"Yes"| Skip(["Skip duplicate"])
+    Duplicate -->|"No"| Cache{"Parse cache hit? (cache/parsed/{doc_hash}.json)"}
+    Cache -->|"Yes"| Chunk["Heading-first token chunking (650 tokens, overlap 80)"]
+    Cache -->|"No"| Type{"Standalone image?"}
+    Type -->|"Yes"| Vision["Jina VLM / OCR (describe_figure)"]
+    Type -->|"No"| Parse["Docling primary (pypdf / heading fallback)"]
+    Parse --> OCR{"PDF page < 20 chars?"}
+    OCR -->|"Yes (non-blank)"| PageOCR["Per-page Jina OCR (jina-ocr-v1 via pypdfium2)"]
+    OCR -->|"No"| SaveCache["Save raw blocks atomically to parse cache"]
+    PageOCR --> SaveCache
+    Vision --> SaveCache
+    SaveCache --> Chunk
+    Chunk --> IDs["Deterministic IDs ({doc_hash}_{page_range}_{idx:04d})"]
+    IDs --> Dense["Jina Embeddings (retrieval.passage, 1024-dim)"]
+    Dense --> Qdrant[("Qdrant (Local disk or Qdrant Cloud)")]
+    Qdrant --> Done(["Document indexed"])
 ```
-
-**Planned retrieval upgrade:** Dense + sparse BM25 search with reciprocal rank fusion remains future work. It is not part of the running pipeline shown above.
 
 ## Repository Structure
 
@@ -121,48 +106,56 @@ flowchart TD
 
 ```text
 anri/
-├── main.py                            # Local development launcher (Uvicorn server)
-├── test_agent_graph.py                # End-to-end integration test suite
-├── list_gemini_models.py              # Utility to inspect Gemini API quotas & models
+├── main.py                            # Local Uvicorn launcher (http://127.0.0.1:8000)
+├── test_agent_graph.py                # End-to-end LangGraph integration test script
+├── list_gemini_models.py              # Utility to inspect Gemini API models & quotas
 ├── pyproject.toml                     # uv project configuration and dependencies
+├── uv.lock                            # Locked dependency graph
 ├── .env.example                       # Environment variable template
-├── data/                              # Working directory for raw document uploads
-├── qdrant_data/                       # Local Qdrant persistent storage on disk
+├── SYSTEM_DESIGN.md                   # Detailed architecture & step-by-step data flows
+├── QDRANT_CLOUD_MIGRATION_GUIDE.md    # Guide for migrating from local Qdrant to Qdrant Cloud
+├── scripts/
+│   └── check_qdrant_cloud.py          # Read-only Qdrant Cloud connectivity checker
+├── data/                              # Uploaded & local source documents (git-ignored)
+├── cache/parsed/                      # SHA-256 keyed JSON parse cache (git-ignored)
+├── qdrant_data/                       # Default local Qdrant disk storage (git-ignored)
 └── src/
-    ├── config.py                      # Pydantic Settings loader with hardware thread bounds
+    ├── config.py                      # Pydantic Settings loader with OpenBLAS guards
     ├── schemas.py                     # DocumentChunk, QueryRequest, QueryResponse contracts
     ├── agent/
-    │   ├── graph.py                   # LangGraph StateGraph assembly and compilation
-    │   ├── llm.py                     # REST-based inference client (Groq / Gemini)
-    │   ├── nodes.py                   # State machine node executors (triage, retrieve, etc.)
+    │   ├── graph.py                   # LangGraph StateGraph assembly & compilation
+    │   ├── llm.py                     # REST inference & SSE streaming client (Groq / Gemini)
+    │   ├── nodes.py                   # Node executors (triage, retrieve, rerank, grade, rewrite, generate)
     │   ├── prompts.py                 # Grounding, grading, rewriting, and triage prompts
-    │   ├── reranker.py                # Thread-safe Cross-Encoder reranker singleton
+    │   ├── reranker.py                # Pooled JinaReranker (/v1/rerank) singleton
     │   └── state.py                   # RAGState TypedDict contract
     ├── ingestion/
-    │   ├── embeddings.py              # Local Hugging Face & Gemini embedder wrappers
-    │   ├── parser.py                  # IBM Docling parser & hierarchical chunk generator
-    │   ├── pipeline.py                # SHA-256 ingestion orchestrator
-    │   └── vision.py                  # Gemini Vision VLM figure extraction
+    │   ├── embeddings.py              # Pooled JinaEmbedder (/v1/embeddings) & GeminiEmbedder
+    │   ├── parser.py                  # Docling primary parser, per-page OCR trigger, hash cache & token chunker
+    │   ├── pipeline.py                # IngestionPipeline orchestrator (SHA-256 dedup & safe re-index)
+    │   └── vision.py                  # VLMVisionCaptioner (Jina OCR/VLM & Gemini Vision)
     ├── storage/
-    │   └── vector_store.py            # Thread-safe Qdrant client singleton
+    │   └── vector_store.py            # Thread-safe QdrantVectorStore singleton & dim guard
     └── dashboard/
-        ├── server.py                  # FastAPI telemetry service & execution tracer
+        ├── jobs.py                    # Bounded background IngestionJobManager queue & status registry
+        ├── server.py                  # FastAPI telemetry service, async upload/ingest & SSE query routes
         └── static/
-            ├── index.html             # Precision Observability Console interface
-            ├── style.css              # Dashboard layout and visual styling
-            └── app.js                 # Event listeners, circuit animations, and REST polling
+            ├── index.html             # Precision Observability Console UI
+            ├── style.css              # Console styling
+            └── app.js                 # Telemetry polling, job status tracking, SSE streaming & chunk drawer
 ```
 
 </details>
 
 ## Prerequisites
 
-- **Python**: `3.12` (the project requires `>=3.12,<3.13`)
-- **Package Manager**: [uv](https://github.com/astral-sh/uv) (recommended) or standard `pip`
-- **Hardware Acceleration (Optional)**: NVIDIA GPU with CUDA 12.x for accelerated local embedding and cross-encoder inference (CPU fallback supported automatically)
-- **API Keys**:
-  - [Groq API Key](https://console.groq.com/) (Required when using Groq for generation)
-  - [Google Gemini API Key](https://aistudio.google.com/) (Optional: required for VLM diagram captioning or Gemini embeddings)
+- **Python:** `3.12` (`>=3.12,<3.13`)
+- **Package Manager:** [uv](https://github.com/astral-sh/uv) (recommended) or standard `pip`
+- **API Keys:**
+  - [Jina AI API Key](https://jina.ai/api-dashboard/key-manager) — Required for default embeddings (`jina-embeddings-v5-text-small`), reranking (`jina-reranker-v3.5`), and OCR/VLM (`jina-ocr-v1` / `jina-vlm`)
+  - [Groq API Key](https://console.groq.com/) — Required when `LLM_PROVIDER=groq` (default)
+  - [Google Gemini API Key](https://aistudio.google.com/) — Required when using `LLM_PROVIDER=gemini`, `EMBEDDING_PROVIDER=gemini`, or `VISION_PROVIDER=gemini`
+- **Vector Store:** Local disk (`./qdrant_data`) works with zero external setup, or set `QDRANT_URL` + `QDRANT_API_KEY` for [Qdrant Cloud](QDRANT_CLOUD_MIGRATION_GUIDE.md)
 
 ## Installation & Setup
 
@@ -175,257 +168,282 @@ cd Anri-
 
 ### 2. Set Up Virtual Environment & Dependencies
 
-Using `uv`:
+Create the virtual environment and install dependencies with `uv`:
 
 ```bash
 uv venv --python 3.12
-```
-
-Activate the virtual environment:
-- **Windows (PowerShell)**:
-  ```powershell
-  .venv\Scripts\Activate.ps1
-  ```
-- **Linux / macOS**:
-  ```bash
-  source .venv/bin/activate
-  ```
-
-Install dependencies:
-
-```bash
 uv sync
 ```
 
-> **PyTorch CUDA Note (Windows / Linux GPU):**
-> If you are utilizing an NVIDIA GPU, ensure PyTorch is installed with CUDA support. `uv sync` will not overwrite existing CUDA wheels if you launch scripts using `uv run --no-sync` or activate `.venv` directly.
-> To install CUDA PyTorch manually:
-> ```bash
-> pip install torch --index-url https://download.pytorch.org/whl/cu124
-> ```
+Activate the environment when running scripts directly:
+
+- **Windows (PowerShell):**
+  ```powershell
+  .venv\Scripts\Activate.ps1
+  ```
+- **Linux / macOS:**
+  ```bash
+  source .venv/bin/activate
+  ```
 
 ### 3. Configure Environment Variables
 
 Copy [`.env.example`](.env.example) to `.env`:
 
-**Windows (PowerShell)**
+- **Windows (PowerShell):**
+  ```powershell
+  Copy-Item .env.example .env
+  ```
+- **Linux / macOS:**
+  ```bash
+  cp .env.example .env
+  ```
 
-```powershell
-Copy-Item .env.example .env
-```
-
-**Linux / macOS**
-
-```bash
-cp .env.example .env
-```
-
-Edit `.env` with your API credentials:
+Populate your API keys and provider settings in `.env`:
 
 ```ini
 # Primary LLM Engine
 LLM_PROVIDER=groq
-GROQ_API_KEY=gsk_your_groq_api_key_here
+GROQ_API_KEY=your_groq_api_key_here
 GROQ_MODEL=qwen/qwen3.8-27b
 GROQ_TEMPERATURE=0.3
 
-# Google Gemini (VLM Figure Analysis & Optional Fallback)
+# Optional Gemini Fallback / Vision / Embeddings
 GEMINI_API_KEY=your_gemini_api_key_here
 GEMINI_MODEL=gemini-3.6-flash
 
-# Local Dense Embeddings (Hugging Face)
-EMBEDDING_PROVIDER=huggingface
-LOCAL_EMBEDDING_MODEL=BAAI/bge-small-en-v1.5
-EMBEDDING_DIM=384
-EMBEDDING_DEVICE=cuda
+# Jina AI (Embeddings, Reranker, OCR/VLM)
+JINA_API_KEY=your_jina_api_key_here
+JINA_EMBEDDING_MODEL=jina-embeddings-v5-text-small
+JINA_EMBEDDING_DIM=1024
+JINA_RERANKER_MODEL=jina-reranker-v3.5
+JINA_OCR_MODEL=jina-ocr-v1
+JINA_VLM_MODEL=jina-vlm
+EMBEDDING_PROVIDER=jina
+RERANKER_PROVIDER=jina
+VISION_PROVIDER=jina
+ENABLE_PER_PAGE_OCR=true
 
-# Two-Stage Reranker
-USE_RERANKER=true
-RERANKER_PROVIDER=flashrank
-RERANKER_MODEL=ms-marco-MiniLM-L-12-v2
-RERANK_CANDIDATES_K=15
-RERANKER_DEVICE=cpu
-
-# Vector DB & Storage (set QDRANT_URL for a remote server)
+# Qdrant Vector Database (leave QDRANT_URL empty for local ./qdrant_data)
+QDRANT_PATH=./qdrant_data
 QDRANT_URL=
 QDRANT_API_KEY=
-QDRANT_PATH=./qdrant_data
-QDRANT_COLLECTION_NAME=knowledge_chunks
+QDRANT_COLLECTION_NAME=knowledge_chunks_jina
 
-# RAG Reasoning Bounds
-CONFIDENCE_THRESHOLD=0.70
+# Chunking, Cache & RAG Controls
+CHUNK_MAX_TOKENS=650
+CHUNK_OVERLAP_TOKENS=80
+ENABLE_PARSE_CACHE=true
+USE_RERANKER=true
+RERANK_CANDIDATES_K=15
 RETRIEVAL_TOP_K=5
+CONFIDENCE_THRESHOLD=0.70
+
+# LangSmith Observability (local .env or deployed host env vars)
+ANRI_ENV=development
+LANGSMITH_TRACING=false
+LANGSMITH_API_KEY=your_langsmith_api_key_here
+LANGSMITH_PROJECT=anri-rag
+LANGSMITH_ENDPOINT=https://api.smith.langchain.com
+```
+
+If using Qdrant Cloud, verify cluster connectivity before starting the server:
+
+```bash
+.venv\Scripts\python.exe scripts\check_qdrant_cloud.py
 ```
 
 ## Running the Application
 
 ### 1. Start the Precision Observability Console
 
-Launch the FastAPI development server:
-
 ```bash
-python main.py
+.venv\Scripts\python.exe main.py
 ```
-*(Or via `uv`: `uv run --no-sync main.py`)*
 
-The server will initialize, pre-warm embedding and reranker weights into RAM/VRAM via the FastAPI `lifespan` handler, and mount the dashboard at:
-**[Open the dashboard](http://127.0.0.1:8000)**
+*(On Linux/macOS: `python main.py` or `uv run main.py`.)*
 
-### 2. Ingest documents
+Because embeddings, reranking, and OCR run via Jina AI APIs, startup initializes Qdrant and compiles the LangGraph workflow immediately without loading local embedding or reranker weights into RAM. Open **[http://127.0.0.1:8000](http://127.0.0.1:8000)** and confirm the top ribbon displays `jina-embeddings-v5-text-small [API]` and `jina-reranker-v3.5 [API]`.
 
-- **Via the Web Console**: Drag and drop any `.pdf`, `.md`, or `.txt` file into the upload zone on the dashboard. Ingestion progress, chunk count, and SHA-256 hash will be displayed in real time.
-- **Via Python API**:
+### 2. Ingest Documents
+
+- **Via Web Console:** Drag and drop `.pdf`, `.docx`, `.md`, `.txt`, or image files (`.png`, `.jpg`, `.jpeg`, `.webp`, `.bmp`, `.tiff`) into the upload zone, or click `INGEST` / `RE-INDEX` on existing files in `data/`.
+- **Via Python API:**
   ```python
-  from src.ingestion.pipeline import IngestionPipeline
+  import sys
+  sys.path.insert(0, "src")
+
+  from ingestion.pipeline import IngestionPipeline
 
   pipeline = IngestionPipeline()
   result = pipeline.ingest_file("data/sample_document.pdf")
   print(f"Status: {result.status} | Chunks: {result.chunk_count}")
   ```
 
-### 3. Query the agent
+### 3. Query the Agent
 
-- **Via the Web Console**: Enter questions in the command input box. Watch the circuit flow light up dynamically as nodes execute. Click any chunk to open the metadata inspection drawer.
-- **Via Python API**:
+- **Via Web Console:** Submit a question in the console input bar to watch real-time node transitions, answer token streaming, and retrieved chunk scores (`Cosine` + `Rerank`).
+- **Via Python API:**
   ```python
-  from src.agent.graph import run_rag_query
+  import sys
+  sys.path.insert(0, "src")
+
+  from agent.graph import run_rag_query
 
   response = run_rag_query("What are the key architectural layers?")
   print("Answer:", response.answer)
   print("Confidence:", response.confidence)
   for src in response.sources:
-      print(f"- {src.metadata['source_file']} [p. {src.metadata['page_numbers']}]")
+      print(f"- {src.metadata.get('source_file')} | pages={src.metadata.get('page_numbers')} | section={src.metadata.get('section_path')}")
   ```
 
 ## Environment Variables Reference
 
+All settings are defined in [`src/config.py`](src/config.py):
+
 | Variable | Type | Default | Description |
 | --- | --- | --- | --- |
-| `LLM_PROVIDER` | string | `"groq"` | Active inference engine (`"groq"` or `"gemini"`). |
-| `GROQ_API_KEY` | string | `None` | Authentication key for Groq Cloud API. |
-| `GROQ_MODEL` | string | `"qwen/qwen3.8-27b"` | Groq LLM model name. |
-| `GROQ_TEMPERATURE` | float | `0.3` | Generation temperature for grounded synthesis. |
-| `GEMINI_API_KEY` | string | `None` | Google AI Studio key for VLM figure extraction and fallback. |
-| `GEMINI_MODEL` | string | `"gemini-3.6-flash"` | Gemini model used for generation and query grading. |
-| `EMBEDDING_PROVIDER` | string | `"huggingface"` | Embedding backend (`"huggingface"` or `"gemini"`). |
-| `LOCAL_EMBEDDING_MODEL`| string | `"BAAI/bge-small-en-v1.5"`| Hugging Face model identifier for dense embedding. |
-| `EMBEDDING_DIM` | int | `384` | Dimensionality of embedding vectors (384 for bge-small). |
-| `EMBEDDING_DEVICE` | string | `"cuda"` | Execution target for embeddings (`"cuda"` or `"cpu"`). |
-| `USE_RERANKER` | bool | `true` | Enables/disables the second-stage Cross-Encoder reranker. |
-| `RERANKER_PROVIDER` | string | `"flashrank"` | Reranker engine (`"flashrank"` or `"sentence-transformers"`). |
-| `RERANKER_MODEL` | string | `"ms-marco-MiniLM-L-12-v2"`| Model identifier for cross-encoder reranking. |
-| `RERANK_CANDIDATES_K` | int | `15` | Number of candidate chunks retrieved from vector store. |
-| `RETRIEVAL_TOP_K` | int | `5` | Number of top reranked chunks passed to generator node. |
-| `CONFIDENCE_THRESHOLD`| float | `0.70` | Minimum relevance score required to bypass query rewriter. |
-| `QDRANT_URL` | string | empty | Remote Qdrant URL; when set, remote storage is used instead of the local path. |
-| `QDRANT_API_KEY` | string | `None` | Authentication key for a remote Qdrant server or Cloud cluster. |
-| `QDRANT_PATH` | string | `"./qdrant_data"` | Local disk storage path for Qdrant database. |
-| `QDRANT_COLLECTION_NAME`| string | `"knowledge_chunks"` | Qdrant collection identifier. |
-| `DO_OCR` | bool | `false` | Reserved setting; the current PDF parser disables OCR. |
-| `GENERATE_PICTURE_IMAGES` | bool | `false` | Enable PDF picture extraction for the Gemini Vision captioning path. |
-| `DO_TABLE_STRUCTURE` | bool | `false` | Enable Docling table-structure processing. |
+| `LLM_PROVIDER` | string | `"groq"` | Active LLM inference provider (`"groq"` or `"gemini"`). |
+| `GROQ_API_KEY` | string | `None` | API key for Groq OpenAI-compatible chat completions. |
+| `GROQ_MODEL` | string | `"qwen/qwen3.8-27b"` | Groq model identifier. |
+| `GROQ_TEMPERATURE` | float | `0.3` | Sampling temperature used across agent LLM calls. |
+| `GEMINI_API_KEY` | string | `None` | Google AI Studio key for Gemini LLM, embeddings, or Vision. |
+| `GEMINI_MODEL` | string | `"gemini-3.6-flash"` | Gemini chat/vision model identifier. |
+| `GEMINI_EMBEDDING_MODEL` | string | `"gemini-embedding-001"` | Gemini embedding model when `EMBEDDING_PROVIDER="gemini"`. |
+| `GEMINI_EMBEDDING_DIM` | int | `384` | Output dimension used for Gemini embeddings. |
+| `JINA_API_KEY` | string | `None` | Bearer token for Jina AI `/v1/embeddings`, `/v1/rerank`, and `/v1/chat/completions`. |
+| `JINA_API_BASE_URL` | string | `"https://api.jina.ai/v1"` | Base URL for Jina AI Search Foundation APIs. |
+| `JINA_EMBEDDING_MODEL` | string | `"jina-embeddings-v5-text-small"` | Jina embedding model (`v5-text-small`, `v5-text-nano`, `v5-omni-*`, etc.). |
+| `JINA_EMBEDDING_DIM` | int | `1024` | Output dimension (`1024` for `v5-text-small`; `768` for `v5-text-nano`). |
+| `JINA_RERANKER_MODEL` | string | `"jina-reranker-v3.5"` | Jina reranker model (`jina-reranker-v3.5`, `jina-reranker-v3`, etc.). |
+| `JINA_OCR_MODEL` | string | `"jina-ocr-v1"` | Jina OCR model used on PDF pages lacking a text layer. |
+| `JINA_VLM_MODEL` | string | `"jina-vlm"` | Jina vision-language model used for figure/diagram descriptions. |
+| `JINA_TIMEOUT_SECONDS` | float | `45.0` | HTTP request timeout for pooled Jina API calls. |
+| `EMBEDDING_PROVIDER` | string | `"jina"` | Active embedding backend (`"jina"` or `"gemini"`). |
+| `VISION_PROVIDER` | string | `"jina"` | Active OCR/VLM backend (`"jina"` or `"gemini"`). |
+| `ENABLE_PER_PAGE_OCR` | bool | `true` | Send only textless (`< 20` chars), non-blank PDF pages to OCR. |
+| `QDRANT_PATH` | string | `"./qdrant_data"` | Local disk directory for Qdrant when `QDRANT_URL` is unset. |
+| `QDRANT_URL` | string | `None` | Remote Qdrant server or Qdrant Cloud URL. |
+| `QDRANT_API_KEY` | string | `None` | API key for remote Qdrant or Qdrant Cloud. |
+| `QDRANT_COLLECTION_NAME` | string | `"knowledge_chunks_jina"` | Target Qdrant collection name. |
+| `USE_RERANKER` | bool | `true` | Enables/disables the second-stage `rerank_node`. |
+| `RERANKER_PROVIDER` | string | `"jina"` | Reranker provider (`"jina"`). |
+| `RERANK_CANDIDATES_K` | int | `15` | Number of candidate chunks fetched from Qdrant before reranking. |
+| `DO_OCR` | bool | `false` | Keeps Docling's built-in OCR disabled (per-page Jina OCR runs instead). |
+| `DO_TABLE_STRUCTURE` | bool | `false` | Enables Docling table-structure analysis. |
+| `FORCE_BACKEND_TEXT` | bool | `true` | Instructs Docling PDF pipeline to prefer native PDF text layers. |
+| `GENERATE_PICTURE_IMAGES` | bool | `false` | Enables cropping PDF figures for `describe_figure()` captioning. |
+| `CHUNK_MAX_TOKENS` | int | `650` | Maximum tokens per chunk after `section_path` grouping. |
+| `CHUNK_OVERLAP_TOKENS` | int | `80` | Token overlap across split sub-chunks. |
+| `ENABLE_PARSE_CACHE` | bool | `true` | Enables SHA-256 keyed parse caching under `PARSE_CACHE_DIR`. |
+| `PARSE_CACHE_DIR` | string | `"./cache/parsed"` | Directory storing cached pre-chunk document JSON files. |
+| `CONFIDENCE_THRESHOLD` | float | `0.70` | Minimum `grade_node` score (`0.0–1.0`) required to generate an answer. |
+| `RETRIEVAL_TOP_K` | int | `5` | Number of top reranked chunks passed to `grade_node` and `generate_node`. |
+| `ALLOW_MOCK_FALLBACK` | bool | `false` | Never affects embeddings (which always fail fast); gates offline mock fallback in `reranker.py` / `vision.py`. |
+| `ANRI_ENV` | string | `"development"` | Runtime environment tag (`development`, `staging`, `production`) attached to LangSmith traces and `/api/stats`. |
+| `LANGSMITH_TRACING` | bool | `false` | Enables persistent LangSmith tracing for LangGraph nodes, LLM calls, embeddings, Qdrant search, and reranking. |
+| `LANGSMITH_API_KEY` | string | `None` | LangSmith API key used locally via `.env` or in deployed host secrets. |
+| `LANGSMITH_PROJECT` | string | `"anri-rag"` | Target LangSmith project name for organizing traces across environments. |
+| `LANGSMITH_ENDPOINT` | string | `"https://api.smith.langchain.com"` | LangSmith API endpoint (`https://eu.api.smith.langchain.com` for EU workspaces). |
+| `LANGSMITH_TRACING_BACKGROUND` | bool | `true` | Uses non-blocking background batching (`false` flushes synchronously on serverless hosts). |
 
 ## Core Technical Deep Dive
 
 ### 1. Intent Classification & Triage
 
-Before querying the vector database, incoming queries pass through `triage_node`:
-- **Direct Queries** (e.g., *"Hello"*, *"What can you do?"*, *"Who are you?"*): Routed directly to `direct_generate_node`. Generates a conversational greeting without executing expensive embedding or vector searches.
-- **Retrieval Queries** (e.g., *"What is the formula on page 4?"*): Routed to the full two-stage RAG pipeline.
+Incoming questions enter `triage_node` (`TRIAGE_SYSTEM_PROMPT` in `src/agent/prompts.py`):
+- **Direct queries** (greetings, small talk, capability questions): Routed to `direct_generate_node` with `confidence_score = 1.0`, bypassing embeddings, Qdrant, and reranking.
+- **Technical / factual queries** (or triage errors): Routed to `retrieve_node`.
 
-### 2. Two-Stage Retrieval
+### 2. Two-Stage Retrieval with Jina AI
 
-Dense embedding search handles semantic recall, but cross-encoders provide superior precision:
+1. **Stage 1 — Dense Vector Search:** `JinaEmbedder` encodes the query with `task="retrieval.query"` (`1024`-dim) and fetches up to `15` Cosine candidates from Qdrant. Documents are indexed with `task="retrieval.passage"` in batches of up to `64`.
+2. **Stage 2 — Listwise Reranking:** `JinaReranker` submits the query and candidate texts (batched `<= 64`, `return_documents=False`) to `/v1/rerank` using `jina-reranker-v3.5`, validates returned indices and finite scores, annotates `chunk.metadata["rerank_score"]`, and keeps the top `5`.
 
-1. **Stage 1 (Bi-Encoder Dense Search):** Qdrant performs cosine similarity across all indexed vectors, retrieving the top $k=15$ candidate chunks.
-2. **Stage 2 (Cross-Encoder Reranker):** The query and candidates are jointly scored through a Cross-Encoder transformer (`(query, chunk_text)` pair). Chunks are sorted by cross-attention score, and only the top $k=4$ are supplied to the generation context.
+### 3. Per-Page OCR, Parse Cache & Deterministic Chunking
 
-### 3. Self-Correction & Grading
+- **Single parser per file:** Docling runs first; `pypdf` (for PDFs) or a Markdown heading parser runs strictly as fallback only if Docling fails.
+- **Selective per-page OCR:** If a PDF page yields `< 20` non-whitespace characters, `pypdfium2` renders just that page (`scale=2.0`), skips uniformly blank pages, and sends non-blank pages to `jina-ocr-v1` (retrying `429`/`5xx` up to 3 attempts).
+- **Hash-keyed parse cache:** Pre-chunk blocks + settings signature are atomically written to `cache/parsed/{doc_hash}.json`, allowing chunk size experiments without re-running Docling or re-paying OCR costs.
+- **Heading-first, token-bounded chunks:** Text blocks sharing the same `section_path` merge up to `650` tokens (keeping tables and figures isolated), then split with `80`-token overlap and deterministic IDs (`{doc_hash}_{page_range}_{index:04d}`, using `p0` for non-paged `.md`/`.txt` files).
 
-The `grade_node` scores context relevance between $0.0$ and $1.0$:
-- **Pass ($\ge 0.70$):** High relevance detected. Context is forwarded to `generate_node` for grounded synthesis with citations.
-- **Fail ($< 0.70$):** Low relevance detected. If `retry_count < 2`, the graph routes to `rewrite_node`, reformulating the user's question with synonyms and structural clarity, then re-retrieves.
-- **Refusal Safeguard:** If relevance remains below threshold after 2 rewrites, the model issues a truthful refusal (*"I do not have sufficient information in the provided documents..."*), when the relevance gate still fails.
+### 4. Self-Correction & Grading
 
-### 4. Concurrency & Vector Store Thread Safety
+`grade_node` serializes the top `5` chunks as a JSON array (isolating untrusted text from system instructions) and asks the LLM for an evidence-sufficiency score (`0.00–1.00`):
+- **Score `>= 0.70`:** `generate_node` synthesizes a grounded answer (streaming tokens over SSE when enabled) with `[Source: <filename>, Page <number>]` or `[Source: <filename>, Section: <section_path>]` citations.
+- **Score `< 0.70` and `retry_count < 2`:** `rewrite_node` preserves exact technical identifiers/errors/versions and loops back to `retrieve_node`.
+- **Score `< 0.70` after `2` retries:** `generate_node` outputs `FALLBACK_REFUSAL_TEMPLATE` stating the insufficient-evidence score and threshold.
 
-On Windows and multi-worker environments, Qdrant file-based storage uses lock files (`.lock`). To prevent `portalocker.exceptions.AlreadyLocked` crashes, `src/storage/vector_store.py` implements a process-wide singleton guarded by a reentrant lock (`threading.RLock`).
+### 5. Concurrency & Vector Dimension Protection
 
-### 5. Vector Dimension Auto-Realignment
-
-If you switch embedding models (e.g., migrating between 768-dim Gemini and 384-dim BGE), `vector_store.ensure_collection()` detects the vector dimension mismatch automatically, archives the old collection, and re-initializes with the correct vector dimensions without throwing array broadcast exceptions.
+- **Thread safety:** `QdrantVectorStore`, `JinaEmbedder`, `JinaReranker`, and `VLMVisionCaptioner` use `threading.RLock` singletons and pooled `httpx.Client` connections, avoiding Qdrant local file lock contention (`portalocker.exceptions.AlreadyLocked`).
+- **Dimension guard:** `QdrantVectorStore.ensure_collection()` inspects existing collections before indexing or searching and raises an explicit `ValueError` on vector dimension mismatches (for example, `384`d vs. `1024`d) without deleting existing vectors.
 
 ## REST API Reference
 
-The FastAPI telemetry service exposes the following endpoints:
-
 | Method | Endpoint | Description |
 | --- | --- | --- |
-| `GET` | `/api/stats` | Returns real-time system stats: document counts, vector count, active embedding/reranker models, and hardware execution devices. |
-| `GET` | `/api/documents` | Scans the `data/` directory and returns indexing status and SHA-256 checksums for each file. |
-| `POST` | `/api/upload` | Multipart file upload to `data/` with automatic immediate indexing. |
-| `POST` | `/api/ingest` | Triggers indexing or re-indexing for a specific file in `data/`. Payload: `{"filename": "doc.pdf", "force_reindex": false}`. |
-| `POST` | `/api/query` | Executes the LangGraph agent reasoning loop. Returns step-by-step latency traces, node execution statuses, rerank scores, and final grounded answer. Payload: `{"question": "..."}`. |
-| `POST` | `/api/query/stream` | Server-sent events for node updates and incremental answer tokens. Payload: `{"question": "..."}`. |
+| `GET` | `/api/stats` | Returns document count, Qdrant vector count, vector dim, collection name, active embedding/reranker/vision/LLM models, `[API]` device tags, and `chunk_max_tokens`. |
+| `GET` | `/api/documents` | Scans `data/` and returns file sizes, SHA-256 digests, and Qdrant indexing status (`has_doc_hash`). |
+| `POST` | `/api/upload` | Multipart upload to `data/` (sanitized, streamed to temp file + SHA-256 off the event loop); returns `202 Accepted` with a queued `job_id` when `auto_ingest=true`. |
+| `POST` | `/api/ingest` | Queues a file in `data/` for background ingestion (`202 Accepted` by default, or pass `?wait=true` to block). Payload: `{"filename": "doc.pdf", "force_reindex": false}`. |
+| `GET` | `/api/ingest/jobs` | Lists active and recently completed background ingestion jobs (supports `?active_only=true`). |
+| `GET` | `/api/ingest/jobs/{job_id}` | Returns status, stage (`deduplicating`/`parsing`/`embedding`/`upserting`), chunk count, and error telemetry for one job. |
+| `POST` | `/api/query` | Runs the LangGraph workflow synchronously and returns final answer, confidence, latency, `steps_trace`, and `retrieved_chunks`. Payload: `{"question": "..."}`. |
+| `POST` | `/api/query/stream` | Streams SSE events (`{"event": "token", ...}`, `{"event": "complete", "trace": ...}`, or `{"event": "error", ...}`). Payload: `{"question": "..."}`. |
 
 ## Automated Testing
 
-An end-to-end integration test suite is provided in `test_agent_graph.py`, covering:
-
-1. **Direct Conversational Route**: Validates triage routing without vector searches.
-2. **Grounded High-Confidence Flow**: Validates retrieval, cross-encoder scoring, and citation generation.
-3. **Structured Response Formatting**: Validates `QueryResponse` Pydantic models.
-4. **Self-Correction & Refusal**: Validates query rewriting and out-of-domain refusal.
-
-Run the test suite inside your virtual environment:
+[`test_agent_graph.py`](test_agent_graph.py) provides an integration test covering `direct` triage routing, high-confidence 2-stage retrieval + reranking, `QueryResponse` schema output, and max-retry refusal (`run_agent_tests()`). It executes against your configured `.env` providers and Qdrant collection:
 
 ```bash
-python test_agent_graph.py
+.venv\Scripts\python.exe test_agent_graph.py
 ```
+
+## Deployment Notes
+
+ANRI is currently configured for **local workstation development** (`127.0.0.1:8000`):
+- FastAPI enables `allow_origins=["*"]` with no API authentication or upload size/type restrictions.
+- `POST /api/upload` and `POST /api/ingest` execute asynchronously on a bounded single-worker in-process queue (`IngestionJobManager` in `src/dashboard/jobs.py`); queued jobs do not survive process restarts, though source files remain in `data/`.
+- No `Dockerfile` or CI/CD config is included yet; if deploying remotely, run as a persistent container (`>= 2 GB` RAM for Docling + CPU PyTorch) backed by Qdrant Cloud (`QDRANT_URL` + `QDRANT_API_KEY`), with `uvicorn` bound to `0.0.0.0:$PORT` and added API authentication/CORS restrictions.
+- **Deployed LangSmith Monitoring:** Set `LANGSMITH_TRACING=true`, `LANGSMITH_API_KEY`, `LANGSMITH_PROJECT` (e.g. `anri-prod`), and `ANRI_ENV=production` in your hosting platform's environment secrets (never bake real keys into Docker images). Keep `LANGSMITH_TRACING_BACKGROUND=true` on container hosts—FastAPI's `lifespan` shutdown calls `flush_langsmith_traces()` (`wait_for_all_tracers()`) before exit—or set `LANGSMITH_TRACING_BACKGROUND=false` on serverless hosts.
 
 ## Troubleshooting Guide
 
-### 1. OpenBLAS Memory Allocation Crash on Windows
+### 1. Vector Dimension Mismatch on Qdrant Startup
+
+**Symptom:** `ValueError: Vector dimension mismatch for Qdrant collection '...': the existing collection uses 384 dimensions, but the configured embedding model uses 1024.`
+
+**Fix:** Your `.env` still points `QDRANT_COLLECTION_NAME` at a legacy 384-dim collection. Change `QDRANT_COLLECTION_NAME` in `.env` to a fresh collection name (such as `knowledge_chunks_jina` or `Anri_jina`), restart the server, and re-ingest documents from `data/`.
+
+### 2. Missing `JINA_API_KEY` or Embedding Failure
+
+**Symptom:** `ValueError: [JinaEmbedder] JINA_API_KEY is not configured` or `RuntimeError: [JinaEmbedder] Embedding API call failed`.
+
+**Fix:** Mock embeddings were removed intentionally so Qdrant is never polluted with synthetic vectors. Verify `JINA_API_KEY` in `.env` (no quotes/extra whitespace) and check your Jina quota/network access.
+
+### 3. OpenBLAS Memory Allocation Crash on Windows
 
 **Symptom:** `OpenBLAS : BLAS : Program is Terminated. Because you tried to allocate more memory than system limit.`
 
-**Root Cause:** PyTorch and Docling spawn multiple worker threads initializing OpenBLAS thread pools concurrently, exceeding thread handles on Windows.
+**Fix:** Docling's transitive PyTorch/NumPy libraries can exhaust Windows thread memory without thread caps. [`main.py`](main.py), [`src/config.py`](src/config.py), and [`src/dashboard/server.py`](src/dashboard/server.py) enforce `OPENBLAS_NUM_THREADS=1`, `OMP_NUM_THREADS=1`, and `MKL_NUM_THREADS=1` before imports.
 
-**Fix:** `src/config.py` and `main.py` explicitly set single-threaded environment variables before any C-extension libraries load:
-
-```python
-os.environ["OPENBLAS_NUM_THREADS"] = "1"
-os.environ["OMP_NUM_THREADS"] = "1"
-os.environ["MKL_NUM_THREADS"] = "1"
-```
-
-### 2. PyTorch Replaced with CPU-Only Wheel
-
-**Symptom:** CUDA is available on system, but `EMBEDDING_DEVICE=cuda` falls back to CPU.
-
-**Root Cause:** Running `uv sync` without pinned index flags may pull standard PyPI CPU wheels.
-
-**Fix:** Always run with `uv run --no-sync main.py` or use your virtual environment's Python directly:
-
-```bash
-.venv\Scripts\python.exe main.py
-```
-
-### 3. Qdrant File Lock Contention
+### 4. Qdrant Local File Lock Contention
 
 **Symptom:** `portalocker.exceptions.AlreadyLocked: .../qdrant_data/meta.json`
 
-**Fix:** Ensure multiple server instances are not running simultaneously. Always obtain the vector store client via `get_vector_store()`, which enforces the reentrant singleton pattern.
+**Fix:** Only one process may open local disk `./qdrant_data` at a time. Close duplicate server/script processes, or configure `QDRANT_URL` and `QDRANT_API_KEY` to use Qdrant Cloud.
 
 ## License
 
-The project README declares **Apache-2.0** licensing. A `LICENSE` file is not currently included in this checkout.
+This README declares **Apache-2.0** licensing (no `LICENSE` file is currently present in this checkout). Note that several Jina AI v5/v3/OCR model weights referenced for API or self-hosted use carry `CC-BY-NC-4.0` model licenses on Hugging Face; verify Jina AI / Elastic terms for commercial workloads.
 
 ---
 
 <div align="center">
   <p><strong>ANRI</strong> · Enterprise Document RAG Agent</p>
   <p>
+    <a href="SYSTEM_DESIGN.md">System design</a> ·
     <a href="QDRANT_CLOUD_MIGRATION_GUIDE.md">Qdrant Cloud guide</a> ·
     <a href="https://github.com/Theshmphony7580/Anri-/issues">Report an issue</a> ·
     <a href="#top">Back to top ↑</a>
