@@ -76,6 +76,14 @@ class Settings(BaseSettings):
     RETRIEVAL_TOP_K: int = 5
     ALLOW_MOCK_FALLBACK: bool = False
 
+    # --- Deployment Environment & LangSmith Observability ---
+    ANRI_ENV: str = "development"
+    LANGSMITH_TRACING: bool = False
+    LANGSMITH_API_KEY: Optional[str] = None
+    LANGSMITH_PROJECT: str = "anri-rag"
+    LANGSMITH_ENDPOINT: str = "https://api.smith.langchain.com"
+    LANGSMITH_TRACING_BACKGROUND: bool = True
+
     model_config = SettingsConfigDict(
         env_file=(DEFAULT_ENV_FILE, ".env"),
         env_file_encoding="utf-8",

@@ -22,6 +22,7 @@ from agent.nodes import (
     generate_node,
 )
 from config import get_settings
+from observability import build_langgraph_run_config, configure_langsmith
 from schemas import QueryResponse
 
 logger = logging.getLogger(__name__)
@@ -61,6 +62,7 @@ def decide_next_step(state: RAGState) -> Literal["generate", "rewrite"]:
 
 def build_rag_graph() -> CompiledStateGraph:
     """Build and compile the LangGraph self-correcting Document RAG workflow with triage & 2-stage retrieval."""
+    configure_langsmith()
     workflow = StateGraph(RAGState)
 
     # Register nodes
@@ -134,7 +136,13 @@ def run_rag_query(question: str) -> QueryResponse:
         "retry_count": 0,
     }
 
-    final_state = graph.invoke(initial_state)
+    final_state = graph.invoke(
+        initial_state,
+        config=build_langgraph_run_config(
+            run_name="anri-rag-query",
+            extra_tags=["sync-invoke"],
+        ),
+    )
 
     return QueryResponse(
         question=final_state.get("question", question),

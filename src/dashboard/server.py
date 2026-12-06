@@ -33,6 +33,12 @@ from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 
 from config import ROOT_DIR, get_settings
+from observability import (
+    build_langgraph_run_config,
+    configure_langsmith,
+    flush_langsmith_traces,
+    get_langsmith_status,
+)
 from storage.vector_store import QdrantVectorStore, get_vector_store
 from ingestion.embeddings import get_embedder
 from ingestion.parser import compute_file_sha256
@@ -46,9 +52,15 @@ from agent.state import RAGState
 async def lifespan(app: FastAPI):
     """Initialize vector store, configured embedding/reranker clients, and LangGraph workflow at startup."""
     settings = get_settings()
+    ls_status = get_langsmith_status(settings)
     emb_provider = settings.EMBEDDING_PROVIDER.lower()
     rr_provider = getattr(settings, "RERANKER_PROVIDER", "jina").lower()
     print("\n[Server Lifespan] Initializing vector store, retrieval providers, and LangGraph state machine...")
+    ls_state = "ENABLED" if ls_status.enabled else f"DISABLED ({ls_status.reason})"
+    print(
+        f"[Server Lifespan] LangSmith tracing: {ls_state} "
+        f"(project='{ls_status.project}', env='{ls_status.environment}')"
+    )
 
     # 1. Thread-safe Qdrant vector store
     get_vector_store()
@@ -66,7 +78,10 @@ async def lifespan(app: FastAPI):
     get_rag_graph()
 
     print("[Server Lifespan] Initialization complete. Ready to serve queries!\n")
-    yield
+    try:
+        yield
+    finally:
+        flush_langsmith_traces()
 
 
 app = FastAPI(
@@ -129,6 +144,7 @@ def get_system_stats() -> Dict[str, Any]:
     rr_model = getattr(reranker, "model_name", settings.JINA_RERANKER_MODEL)
     rr_device = "api"
 
+    ls_status = get_langsmith_status(settings)
     return {
         "total_documents": len(data_files),
         "total_vectors": total_vectors,
@@ -151,6 +167,9 @@ def get_system_stats() -> Dict[str, Any]:
         "llm_model": settings.GROQ_MODEL if settings.LLM_PROVIDER == "groq" else settings.GEMINI_MODEL,
         "confidence_threshold": settings.CONFIDENCE_THRESHOLD,
         "retrieval_top_k": settings.RETRIEVAL_TOP_K,
+        "environment": ls_status.environment,
+        "langsmith_tracing": ls_status.enabled,
+        "langsmith_project": ls_status.project if ls_status.enabled else None,
         "status": "ONLINE",
     }
 
@@ -280,8 +299,15 @@ def _iter_query_events(question: str, stream_answer: bool):
     step_start = time.time()
 
     # Stream through real LangGraph state machine execution transitions
+    run_config = build_langgraph_run_config(
+        settings=settings,
+        run_name="anri-rag-stream" if stream_answer else "anri-rag-query",
+        extra_tags=["dashboard-sse" if stream_answer else "dashboard-rest"],
+        extra_metadata={"stream_answer": stream_answer},
+    )
     for mode, step_output in graph.stream(
         initial_state,
+        config=run_config,
         stream_mode=["updates", "custom"],
     ):
         if mode == "custom":

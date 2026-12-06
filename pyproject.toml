@@ -8,6 +8,7 @@ dependencies = [
     "docling>=2.127.0",
     "langchain-core>=1.6.3",
     "langgraph>=1.2.11",
+    "langsmith>=0.12.4",
     "pydantic>=2.13.5",
     "pydantic-settings>=2.15.0",
     "qdrant-client>=1.19.0",
