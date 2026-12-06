@@ -11,8 +11,10 @@ import time
 from typing import Any, Dict, List, Optional
 
 import httpx
+from langsmith import traceable
 
 from config import get_settings
+from observability import format_embedding_inputs, format_embedding_outputs
 
 logger = logging.getLogger(__name__)
 
@@ -58,6 +60,12 @@ class JinaEmbedder:
         """Generate a normalized embedding vector for a single query or passage."""
         return self.embed_batch([text], is_query=is_query)[0]
 
+    @traceable(
+        run_type="tool",
+        name="JinaEmbedder.embed_batch",
+        process_inputs=format_embedding_inputs,
+        process_outputs=format_embedding_outputs,
+    )
     def embed_batch(self, texts: List[str], is_query: bool = False) -> List[List[float]]:
         """Generate embeddings for multiple texts via Jina AI Embeddings API."""
         if not texts:
@@ -175,6 +183,12 @@ class GeminiEmbedder:
         """Generate embedding for a single text chunk."""
         return self.embed_batch([text])[0]
 
+    @traceable(
+        run_type="tool",
+        name="GeminiEmbedder.embed_batch",
+        process_inputs=format_embedding_inputs,
+        process_outputs=format_embedding_outputs,
+    )
     def embed_batch(self, texts: List[str], is_query: bool = False) -> List[List[float]]:
         """Generate embeddings for multiple texts."""
         if not texts:

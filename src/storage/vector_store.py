@@ -4,10 +4,12 @@ import threading
 import uuid
 from typing import Any, Dict, List, Optional
 
+from langsmith import traceable
 from qdrant_client import QdrantClient, models
 
 from schemas import DocumentChunk
 from config import get_settings
+from observability import format_retriever_inputs, serialize_retrieved_chunks
 
 logger = logging.getLogger(__name__)
 
@@ -193,6 +195,12 @@ class QdrantVectorStore:
             wait=True,
         )
 
+    @traceable(
+        run_type="retriever",
+        name="QdrantVectorStore.search",
+        process_inputs=format_retriever_inputs,
+        process_outputs=serialize_retrieved_chunks,
+    )
     def search(
         self,
         query_vector: List[float],
