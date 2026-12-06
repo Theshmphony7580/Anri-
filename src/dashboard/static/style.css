@@ -352,6 +352,50 @@ body {
   border: 1px solid var(--border-subtle);
 }
 
+.badge-queued {
+  background: rgba(245, 158, 11, 0.12);
+  color: var(--telemetry-amber);
+  border: 1px solid rgba(245, 158, 11, 0.35);
+}
+
+.badge-running {
+  background: rgba(56, 189, 248, 0.14);
+  color: var(--telemetry-ice);
+  border: 1px solid rgba(56, 189, 248, 0.4);
+  animation: ledPulse 1.6s infinite ease-in-out;
+}
+
+.badge-error {
+  background: rgba(239, 68, 68, 0.12);
+  color: var(--telemetry-red);
+  border: 1px solid rgba(239, 68, 68, 0.35);
+}
+
+.upload-status-bar {
+  font-size: 11px;
+  padding: 8px 10px;
+  border-radius: 3px;
+  background: var(--bg-elevated);
+  border: 1px solid var(--border-subtle);
+  color: var(--text-secondary);
+  word-break: break-word;
+}
+
+.upload-status-bar.is-active {
+  border-color: rgba(56, 189, 248, 0.4);
+  color: var(--telemetry-ice);
+}
+
+.upload-status-bar.is-success {
+  border-color: rgba(16, 185, 129, 0.35);
+  color: var(--telemetry-emerald);
+}
+
+.upload-status-bar.is-error {
+  border-color: rgba(239, 68, 68, 0.4);
+  color: var(--telemetry-red);
+}
+
 .btn-action {
   background: var(--bg-elevated);
   border: 1px solid var(--border-subtle);
@@ -367,6 +411,16 @@ body {
 .btn-action:hover {
   background: var(--border-subtle);
   border-color: var(--telemetry-ice);
+}
+
+.btn-action:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
+}
+
+.btn-action:disabled:hover {
+  background: var(--bg-elevated);
+  border-color: var(--border-subtle);
 }
 
 /* ==============================================================================

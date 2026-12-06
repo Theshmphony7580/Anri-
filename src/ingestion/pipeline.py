@@ -1,5 +1,5 @@
 from dataclasses import dataclass
-from typing import Any, List, Optional
+from typing import Any, Callable, List, Optional
 
 from schemas import DocumentChunk
 from storage.vector_store import QdrantVectorStore, get_vector_store
@@ -40,14 +40,29 @@ class IngestionPipeline:
         self.parser = parser or DocumentParser(vision_captioner=self.vision_captioner)
         self.embedder = embedder or get_embedder()
 
-    def ingest_file(self, file_path: str, force_reindex: bool = False) -> IngestionResult:
+    def ingest_file(
+        self,
+        file_path: str,
+        force_reindex: bool = False,
+        progress_callback: Optional[Callable[[str, str], None]] = None,
+    ) -> IngestionResult:
         """Run the ingestion pipeline for a single file."""
         import time
+
+        def _notify(stage: str, message: str) -> None:
+            if progress_callback is None:
+                return
+            try:
+                progress_callback(stage, message)
+            except Exception:
+                pass
+
         t0 = time.time()
         doc_hash = compute_file_sha256(file_path)
         print(f"\n[IngestionPipeline] >>> Starting ingestion for: {file_path}")
 
         # Step 1: Deduplication check
+        _notify("deduplicating", f"Checking SHA-256 deduplication ({doc_hash[:10]}...)...")
         if not force_reindex and self.vector_store.has_doc_hash(doc_hash):
             print(f"[IngestionPipeline] Document already indexed with hash {doc_hash[:10]}... Skipping.")
             return IngestionResult(
@@ -63,6 +78,7 @@ class IngestionPipeline:
 
         # Step 2: Parse and chunk with metadata
         print("[IngestionPipeline] [1/3] Parsing document & extracting hierarchical chunks...")
+        _notify("parsing", "Parsing document & extracting hierarchical chunks...")
         t_parse = time.time()
         chunks = self.parser.parse_document(file_path)
         print(f"[IngestionPipeline] [1/3] Parsing complete: {len(chunks)} chunks in {time.time() - t_parse:.2f}s.")
@@ -78,6 +94,7 @@ class IngestionPipeline:
 
         # Step 3: Generate dense embeddings
         print(f"[IngestionPipeline] [2/3] Generating dense embeddings for {len(chunks)} chunks...")
+        _notify("embedding", f"Generating dense embeddings for {len(chunks)} chunks...")
         t_embed = time.time()
         texts = [c.text for c in chunks]
         vectors = self.embedder.embed_batch(texts)
@@ -85,6 +102,7 @@ class IngestionPipeline:
 
         # Step 4: Upsert to Qdrant
         print(f"[IngestionPipeline] [3/3] Upserting vectors into Qdrant collection '{self.vector_store.collection_name}'...")
+        _notify("upserting", f"Upserting {len(chunks)} vectors into Qdrant...")
         t_upsert = time.time()
         self.vector_store.upsert_chunks(chunks=chunks, vectors=vectors)
         if force_reindex:
