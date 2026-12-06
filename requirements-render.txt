@@ -1,0 +1,21 @@
+# Slim runtime dependencies for Render Free (omits docling / PyTorch / CUDA stack).
+# Keeps pyproject.toml runtime dependencies plus explicit packages formerly
+# pulled transitively via docling (needed for API clients and per-page OCR).
+
+# --- Core Runtime from pyproject.toml (excluding docling) ---
+langchain-core>=1.6.3
+langgraph>=1.2.11
+langsmith>=0.12.4
+pydantic>=2.13.5
+pydantic-settings>=2.15.0
+qdrant-client>=1.19.0
+fastapi>=0.115.0
+uvicorn>=0.30.0
+python-multipart>=0.0.32
+pypdf>=6.19.0
+tiktoken>=0.14.0
+
+# --- Explicit runtime & per-page OCR dependencies (formerly transitive via docling) ---
+httpx>=0.28.1
+pypdfium2>=5.13.0
+pillow>=12.3.0
