@@ -1,0 +1,28 @@
+# Secrets & environment files
+.env
+*.env
+!.env.example
+
+# Local virtual environments, caches & runtime data
+.venv/
+__pycache__/
+*.py[cod]
+*$py.class
+.pytest_cache/
+cache/
+data/
+qdrant_data/
+
+# Git, IDE, tests & non-runtime repo files
+.git/
+.gitignore
+.vscode/
+.agents/
+*.docx
+*.excalidraw
+/*.md
+scripts/
+tests/
+test_*.py
+list_gemini_models.py
+gemini_models_supported.txt
