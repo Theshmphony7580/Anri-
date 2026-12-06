@@ -15,9 +15,11 @@ import time
 from typing import Any, Dict, List, Optional
 
 import httpx
+from langsmith import traceable
 
 from schemas import DocumentChunk
 from config import get_settings
+from observability import format_retriever_inputs, serialize_retrieved_chunks
 
 logger = logging.getLogger(__name__)
 
@@ -88,6 +90,12 @@ class JinaReranker:
         """No-op for cloud API reranking; kept for interface compatibility."""
         return None
 
+    @traceable(
+        run_type="retriever",
+        name="JinaReranker.rerank",
+        process_inputs=format_retriever_inputs,
+        process_outputs=serialize_retrieved_chunks,
+    )
     def rerank(
         self,
         query: str,

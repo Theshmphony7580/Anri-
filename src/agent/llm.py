@@ -12,8 +12,10 @@ import re
 from typing import Any, Dict, Iterator, Optional
 
 import httpx
+from langsmith import traceable
 
 from config import get_settings
+from observability import attach_llm_trace_metadata, format_llm_inputs, join_stream_tokens
 
 logger = logging.getLogger(__name__)
 
@@ -37,6 +39,11 @@ class LLMClient:
         self.gemini_model = gemini_model or settings.GEMINI_MODEL
         self.default_temp = settings.GROQ_TEMPERATURE
 
+    @traceable(
+        run_type="llm",
+        name="LLMClient.generate",
+        process_inputs=format_llm_inputs,
+    )
     def generate(
         self,
         prompt: str,
@@ -46,6 +53,13 @@ class LLMClient:
     ) -> str:
         """Generate text completion using the configured LLM provider."""
         temp = self.default_temp if temperature is None else temperature
+        configured_model = self.gemini_model if self.provider == "gemini" else self.groq_model
+        attach_llm_trace_metadata(
+            provider=self.provider,
+            model=configured_model,
+            temperature=temp,
+            json_mode=json_mode,
+        )
 
         # Try Groq if selected and configured
         if self.provider == "groq" and self.groq_api_key:
@@ -64,8 +78,20 @@ class LLMClient:
                 return self._generate_mock(prompt, system_prompt, json_mode)
 
         # Offline deterministic mock fallback
+        attach_llm_trace_metadata(
+            provider="mock",
+            model="deterministic-mock",
+            temperature=temp,
+            json_mode=json_mode,
+        )
         return self._generate_mock(prompt, system_prompt, json_mode)
 
+    @traceable(
+        run_type="llm",
+        name="LLMClient.stream",
+        process_inputs=format_llm_inputs,
+        reduce_fn=join_stream_tokens,
+    )
     def stream(
         self,
         prompt: str,
@@ -75,6 +101,13 @@ class LLMClient:
     ) -> Iterator[str]:
         """Yield generated text incrementally from the configured provider."""
         temp = self.default_temp if temperature is None else temperature
+        configured_model = self.gemini_model if self.provider == "gemini" else self.groq_model
+        attach_llm_trace_metadata(
+            provider=self.provider,
+            model=configured_model,
+            temperature=temp,
+            json_mode=json_mode,
+        )
         emitted = False
 
         if self.provider == "groq" and self.groq_api_key:
@@ -99,6 +132,12 @@ class LLMClient:
                     raise
                 logger.warning(f"[LLMClient] Gemini stream failed ({e}). Using offline mock fallback.")
 
+        attach_llm_trace_metadata(
+            provider="mock",
+            model="deterministic-mock",
+            temperature=temp,
+            json_mode=json_mode,
+        )
         mock_text = self._generate_mock(prompt, system_prompt, json_mode)
         yield from re.findall(r"\S+\s*", mock_text)
 
@@ -141,6 +180,15 @@ class LLMClient:
                     if not data:
                         continue
                     chunk = json.loads(data)
+                    usage = chunk.get("usage") or (chunk.get("x_groq") or {}).get("usage")
+                    if isinstance(usage, dict):
+                        attach_llm_trace_metadata(
+                            provider="groq",
+                            model=self.groq_model or "qwen/qwen3.8-27b",
+                            temperature=temperature,
+                            json_mode=json_mode,
+                            usage=usage,
+                        )
                     choices = chunk.get("choices", [])
                     if choices:
                         token = choices[0].get("delta", {}).get("content") or ""
@@ -184,6 +232,15 @@ class LLMClient:
                         if not data:
                             continue
                         chunk = json.loads(data)
+                        usage_meta = chunk.get("usageMetadata")
+                        if isinstance(usage_meta, dict):
+                            attach_llm_trace_metadata(
+                                provider="gemini",
+                                model=model_name,
+                                temperature=temperature,
+                                json_mode=json_mode,
+                                usage=usage_meta,
+                            )
                         candidates = chunk.get("candidates", [])
                         if candidates:
                             parts = candidates[0].get("content", {}).get("parts", [])
@@ -230,6 +287,13 @@ class LLMClient:
             resp = client.post(url, headers=headers, json=payload)
             if resp.status_code == 200:
                 data = resp.json()
+                attach_llm_trace_metadata(
+                    provider="groq",
+                    model=target_model,
+                    temperature=temperature,
+                    json_mode=json_mode,
+                    usage=data.get("usage"),
+                )
                 return data["choices"][0]["message"]["content"].strip()
             else:
                 print(f"[LLMClient] Groq error ({target_model}) HTTP {resp.status_code}: {resp.text}")
@@ -271,6 +335,13 @@ class LLMClient:
                     resp = client.post(url, headers=headers, json=payload)
                     if resp.status_code == 200:
                         data = resp.json()
+                        attach_llm_trace_metadata(
+                            provider="gemini",
+                            model=model_name,
+                            temperature=temperature,
+                            json_mode=json_mode,
+                            usage=data.get("usageMetadata"),
+                        )
                         candidates = data.get("candidates", [])
                         if candidates:
                             parts = candidates[0].get("content", {}).get("parts", [])
