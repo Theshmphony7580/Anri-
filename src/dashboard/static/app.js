@@ -16,6 +16,7 @@ document.addEventListener("DOMContentLoaded", () => {
   const documentTableBody = document.getElementById("documentTableBody");
   const dropzone = document.getElementById("dropzone");
   const fileInput = document.getElementById("fileInput");
+  const uploadStatusBar = document.getElementById("uploadStatusBar");
 
   const queryForm = document.getElementById("queryForm");
   const queryInput = document.getElementById("queryInput");
@@ -45,6 +46,187 @@ document.addEventListener("DOMContentLoaded", () => {
   const chunksList = document.getElementById("chunksList");
 
   let systemThreshold = 0.70;
+  let pollTimer = null;
+  let isPollingJobs = false;
+  let cachedDocuments = [];
+  const activeJobIds = new Set();
+
+  function setUploadStatus(message, tone = "info") {
+    if (!uploadStatusBar) return;
+    if (!message) {
+      uploadStatusBar.hidden = true;
+      uploadStatusBar.textContent = "";
+      uploadStatusBar.className = "upload-status-bar mono";
+      return;
+    }
+    uploadStatusBar.hidden = false;
+    uploadStatusBar.className = `upload-status-bar mono${tone ? ` is-${tone}` : ""}`;
+    uploadStatusBar.textContent = message;
+  }
+
+  function formatStageLabel(job) {
+    if (!job) return "INDEXING";
+    if (job.status === "queued") return "QUEUED";
+    if (job.status === "error") return "FAILED";
+    if (job.stage && job.stage !== "queued" && job.stage !== "completed") {
+      return String(job.stage).toUpperCase();
+    }
+    return "INDEXING";
+  }
+
+  function renderDocumentRows(docs) {
+    if (!docs || docs.length === 0) {
+      documentTableBody.innerHTML = `<tr><td colspan="4" class="table-empty mono">No documents found in data/. Drop files above to index.</td></tr>`;
+      return;
+    }
+
+    documentTableBody.innerHTML = "";
+    docs.forEach(doc => {
+      const tr = document.createElement("tr");
+      const job = doc.ingest_job || null;
+      const ingestStatus = doc.ingest_status || (doc.is_indexed ? "indexed" : "unindexed");
+      const isQueued = ingestStatus === "queued";
+      const isRunning = ingestStatus === "running";
+      const isActive = isQueued || isRunning;
+
+      let statusBadge;
+      if (isQueued) {
+        statusBadge = `<span class="badge-status badge-queued" title="${escapeHtml(job?.message || "Queued for background ingestion")}">QUEUED</span>`;
+      } else if (isRunning) {
+        const stageText = formatStageLabel(job);
+        statusBadge = `<span class="badge-status badge-running" title="${escapeHtml(job?.message || "Indexing in progress")}">${escapeHtml(stageText)}</span>`;
+      } else if (ingestStatus === "error") {
+        const errTitle = job?.error || doc.error || job?.message || "Ingestion failed";
+        statusBadge = `<span class="badge-status badge-error" title="${escapeHtml(errTitle)}">FAILED</span>`;
+      } else if (doc.is_indexed) {
+        statusBadge = `<span class="badge-status badge-indexed">INDEXED</span>`;
+      } else {
+        statusBadge = `<span class="badge-status badge-unindexed">UNINDEXED</span>`;
+      }
+
+      const safeFilename = escapeHtml(doc.filename);
+      const safeHash = escapeHtml(doc.doc_hash);
+      const safeHashShort = escapeHtml(doc.doc_hash_short);
+      const reindexAttr = doc.is_indexed ? "true" : "false";
+
+      let actionBtn;
+      if (isActive) {
+        const label = isQueued ? "QUEUED" : "INDEXING...";
+        actionBtn = `<button class="btn-action" data-file="${safeFilename}" data-reindex="${reindexAttr}" disabled>${label}</button>`;
+      } else if (doc.is_indexed) {
+        actionBtn = `<button class="btn-action" data-file="${safeFilename}" data-reindex="true">RE-INDEX</button>`;
+      } else if (ingestStatus === "error") {
+        actionBtn = `<button class="btn-action" data-file="${safeFilename}" data-reindex="false">RETRY</button>`;
+      } else {
+        actionBtn = `<button class="btn-action" data-file="${safeFilename}" data-reindex="false">INGEST</button>`;
+      }
+
+      tr.innerHTML = `
+        <td>
+          <span class="doc-name">${safeFilename}</span>
+          <span class="doc-hash mono" title="${safeHash}">SHA: ${safeHashShort}</span>
+        </td>
+        <td class="mono">${escapeHtml(String(doc.size_kb))} KB</td>
+        <td>${statusBadge}</td>
+        <td>${actionBtn}</td>
+      `;
+
+      documentTableBody.appendChild(tr);
+    });
+
+    documentTableBody.querySelectorAll(".btn-action").forEach(btn => {
+      btn.addEventListener("click", () => {
+        const filename = btn.getAttribute("data-file");
+        const force = btn.getAttribute("data-reindex") === "true";
+        ingestDocument(filename, force, btn);
+      });
+    });
+  }
+
+  function ensureJobPolling() {
+    if (pollTimer !== null) return;
+    pollTimer = setInterval(() => {
+      pollIngestionJobs();
+    }, 2000);
+  }
+
+  function stopJobPolling() {
+    if (pollTimer !== null) {
+      clearInterval(pollTimer);
+      pollTimer = null;
+    }
+  }
+
+  async function pollIngestionJobs() {
+    if (isPollingJobs) return;
+    isPollingJobs = true;
+    try {
+      const res = await fetch("/api/ingest/jobs");
+      if (!res.ok) return;
+      const payload = await res.json();
+      const jobs = payload.jobs || [];
+
+      const activeJobs = jobs.filter(j => j.status === "queued" || j.status === "running");
+      const jobsById = new Map(jobs.map(j => [j.job_id, j]));
+      const latestByDoc = new Map();
+      for (const job of jobs) {
+        if (job.doc_hash && !latestByDoc.has(job.doc_hash)) {
+          latestByDoc.set(job.doc_hash, job);
+        }
+        if (job.filename && !latestByDoc.has(`name:${job.filename}`)) {
+          latestByDoc.set(`name:${job.filename}`, job);
+        }
+      }
+
+      let finishedJob = null;
+      for (const trackedId of Array.from(activeJobIds)) {
+        const tracked = jobsById.get(trackedId);
+        if (tracked && tracked.status !== "queued" && tracked.status !== "running") {
+          activeJobIds.delete(trackedId);
+          finishedJob = tracked;
+        }
+      }
+
+      activeJobs.forEach(j => activeJobIds.add(j.job_id));
+
+      if (cachedDocuments.length > 0) {
+        cachedDocuments = cachedDocuments.map(doc => {
+          const byHash = latestByDoc.get(doc.doc_hash);
+          const byName = latestByDoc.get(`name:${doc.filename}`);
+          const match = byHash || (byName && (byName.status === "queued" || byName.status === "running") ? byName : null);
+          if (!match) return doc;
+          const nextStatus = (match.status === "queued" || match.status === "running" || match.status === "error")
+            ? match.status
+            : "indexed";
+          return {
+            ...doc,
+            is_indexed: match.status === "indexed" || match.status === "skipped_duplicate" ? true : doc.is_indexed,
+            ingest_status: nextStatus,
+            ingest_job: match,
+          };
+        });
+        renderDocumentRows(cachedDocuments);
+      }
+
+      if (finishedJob) {
+        if (finishedJob.status === "error") {
+          setUploadStatus(`${finishedJob.filename}: ${finishedJob.error || finishedJob.message}`, "error");
+        } else {
+          setUploadStatus(`${finishedJob.filename}: ${finishedJob.message}`, "success");
+        }
+        await fetchStats();
+        await fetchDocuments();
+      }
+
+      if (activeJobs.length === 0 && activeJobIds.size === 0) {
+        stopJobPolling();
+      }
+    } catch (err) {
+      console.warn("[Telemetry] Failed to poll ingestion jobs:", err);
+    } finally {
+      isPollingJobs = false;
+    }
+  }
 
   // =========================================================================
   // Telemetry & Stats Fetching
@@ -77,58 +259,33 @@ document.addEventListener("DOMContentLoaded", () => {
   // =========================================================================
   async function fetchDocuments() {
     try {
-      documentTableBody.innerHTML = `<tr><td colspan="4" class="table-empty mono">Scanning storage repository...</td></tr>`;
+      if (cachedDocuments.length === 0) {
+        documentTableBody.innerHTML = `<tr><td colspan="4" class="table-empty mono">Scanning storage repository...</td></tr>`;
+      }
       const res = await fetch("/api/documents");
       if (!res.ok) return;
       const docs = await res.json();
+      cachedDocuments = docs || [];
 
-      if (!docs || docs.length === 0) {
-        documentTableBody.innerHTML = `<tr><td colspan="4" class="table-empty mono">No documents found in data/. Drop files above to index.</td></tr>`;
-        return;
+      cachedDocuments.forEach(doc => {
+        if (doc.ingest_job && (doc.ingest_job.status === "queued" || doc.ingest_job.status === "running")) {
+          activeJobIds.add(doc.ingest_job.job_id);
+        }
+      });
+
+      renderDocumentRows(cachedDocuments);
+
+      if (activeJobIds.size > 0) {
+        ensureJobPolling();
       }
-
-      documentTableBody.innerHTML = "";
-      docs.forEach(doc => {
-        const tr = document.createElement("tr");
-
-        const statusBadge = doc.is_indexed
-          ? `<span class="badge-status badge-indexed">INDEXED</span>`
-          : `<span class="badge-status badge-unindexed">UNINDEXED</span>`;
-
-        const actionBtn = doc.is_indexed
-          ? `<button class="btn-action" data-file="${doc.filename}" data-reindex="true">RE-INDEX</button>`
-          : `<button class="btn-action" data-file="${doc.filename}" data-reindex="false">INGEST</button>`;
-
-        tr.innerHTML = `
-          <td>
-            <span class="doc-name">${escapeHtml(doc.filename)}</span>
-            <span class="doc-hash mono" title="${doc.doc_hash}">SHA: ${doc.doc_hash_short}</span>
-          </td>
-          <td class="mono">${doc.size_kb} KB</td>
-          <td>${statusBadge}</td>
-          <td>${actionBtn}</td>
-        `;
-
-        documentTableBody.appendChild(tr);
-      });
-
-      // Bind action buttons
-      documentTableBody.querySelectorAll(".btn-action").forEach(btn => {
-        btn.addEventListener("click", () => {
-          const filename = btn.getAttribute("data-file");
-          const force = btn.getAttribute("data-reindex") === "true";
-          ingestDocument(filename, force, btn);
-        });
-      });
-
     } catch (err) {
-      documentTableBody.innerHTML = `<tr><td colspan="4" class="table-empty mono text-red">Error loading ledger: ${err.message}</td></tr>`;
+      documentTableBody.innerHTML = `<tr><td colspan="4" class="table-empty mono text-red">Error loading ledger: ${escapeHtml(err.message)}</td></tr>`;
     }
   }
 
   async function ingestDocument(filename, forceReindex, buttonElem) {
     const originalText = buttonElem.textContent;
-    buttonElem.textContent = "INDEXING...";
+    buttonElem.textContent = "QUEUEING...";
     buttonElem.disabled = true;
 
     try {
@@ -145,14 +302,21 @@ document.addEventListener("DOMContentLoaded", () => {
       }
 
       if (res.ok) {
+        if (data.job_id) {
+          activeJobIds.add(data.job_id);
+          setUploadStatus(data.message || `Queued '${filename}' for background ingestion.`, "active");
+          ensureJobPolling();
+        }
         await fetchStats();
         await fetchDocuments();
       } else {
-        alert(`Ingestion failed: ${data.detail || data.message || "Unknown error"}`);
+        const msg = data.detail || data.message || "Unknown error";
+        setUploadStatus(`Ingestion failed for ${filename}: ${msg}`, "error");
+        buttonElem.textContent = originalText;
+        buttonElem.disabled = false;
       }
     } catch (err) {
-      alert(`Network error: ${err.message}`);
-    } finally {
+      setUploadStatus(`Network error queueing ${filename}: ${err.message}`, "error");
       buttonElem.textContent = originalText;
       buttonElem.disabled = false;
     }
@@ -186,6 +350,10 @@ document.addEventListener("DOMContentLoaded", () => {
   });
 
   async function handleUploadFiles(files) {
+    setUploadStatus(`Uploading ${files.length} file(s)...`, "active");
+    const errors = [];
+    let lastQueuedMsg = "";
+
     for (const file of files) {
       const formData = new FormData();
       formData.append("file", file);
@@ -195,15 +363,41 @@ document.addEventListener("DOMContentLoaded", () => {
           method: "POST",
           body: formData
         });
+        let data = {};
+        try {
+          data = await res.json();
+        } catch (parseErr) {
+          data = { detail: `HTTP ${res.status}: ${res.statusText}` };
+        }
+
         if (!res.ok) {
-          console.error("Upload error for file:", file.name);
+          const errMsg = `${file.name}: ${data.detail || data.message || `HTTP ${res.status}`}`;
+          errors.push(errMsg);
+          console.error("Upload error:", errMsg);
+        } else if (data.job_id) {
+          activeJobIds.add(data.job_id);
+          lastQueuedMsg = data.message || `Uploaded '${file.name}' and queued for background ingestion.`;
         }
       } catch (err) {
+        const errMsg = `${file.name}: ${err.message}`;
+        errors.push(errMsg);
         console.error("Upload network error:", err);
       }
     }
+
+    if (errors.length > 0) {
+      setUploadStatus(errors.join(" | "), "error");
+    } else if (lastQueuedMsg) {
+      setUploadStatus(lastQueuedMsg, "active");
+    } else {
+      setUploadStatus("");
+    }
+
     await fetchStats();
     await fetchDocuments();
+    if (activeJobIds.size > 0) {
+      ensureJobPolling();
+    }
   }
 
   // =========================================================================
