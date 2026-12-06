@@ -7,6 +7,7 @@ Provides high-density REST endpoints for:
 - Step-by-step LangGraph state machine execution tracing
 """
 
+import hashlib
 import os
 import json
 
@@ -17,20 +18,21 @@ os.environ.setdefault("MKL_NUM_THREADS", "1")
 
 import sys
 from pathlib import Path
-import shutil
 import time
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Tuple
+import uuid
 
 _SRC_DIR = Path(__file__).resolve().parent.parent
 if str(_SRC_DIR) not in sys.path:
     sys.path.insert(0, str(_SRC_DIR))
 
 from contextlib import asynccontextmanager
-from fastapi import FastAPI, File, HTTPException, UploadFile
+from fastapi import FastAPI, File, HTTPException, Response, UploadFile, status
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
+from starlette.concurrency import run_in_threadpool
 
 from config import ROOT_DIR, get_settings
 from observability import (
@@ -42,7 +44,7 @@ from observability import (
 from storage.vector_store import QdrantVectorStore, get_vector_store
 from ingestion.embeddings import get_embedder
 from ingestion.parser import compute_file_sha256
-from ingestion.pipeline import IngestionPipeline
+from dashboard.jobs import get_ingestion_job_manager
 from agent.reranker import get_reranker
 from agent.graph import get_rag_graph, decide_next_step
 from agent.state import RAGState
@@ -77,10 +79,22 @@ async def lifespan(app: FastAPI):
     # 4. Compiled LangGraph StateMachine
     get_rag_graph()
 
+    # 5. Clean stale staged upload temp files and start background ingestion worker
+    for stale_tmp in DATA_DIR.glob(".*.upload.tmp"):
+        try:
+            if stale_tmp.is_file():
+                stale_tmp.unlink(missing_ok=True)
+        except OSError:
+            pass
+
+    job_manager = get_ingestion_job_manager()
+    job_manager.start()
+
     print("[Server Lifespan] Initialization complete. Ready to serve queries!\n")
     try:
         yield
     finally:
+        job_manager.shutdown(timeout=5.0)
         flush_langsmith_traces()
 
 
@@ -115,6 +129,70 @@ class IngestPayload(BaseModel):
     force_reindex: bool = False
 
 
+@app.get("/health")
+async def health_check() -> Dict[str, str]:
+    """Lightweight liveness probe without Qdrant, filesystem, or external API calls."""
+    return {"status": "ok", "version": app.version}
+
+
+def _resolve_data_file(raw_filename: Optional[str]) -> Tuple[str, Path]:
+    """Validate and resolve a filename inside DATA_DIR, blocking traversal and hidden files."""
+    if not raw_filename or not raw_filename.strip():
+        raise HTTPException(status_code=400, detail="Filename must not be empty.")
+
+    normalized_parts = Path(raw_filename.strip().replace("\\", "/")).parts
+    if ".." in normalized_parts:
+        raise HTTPException(status_code=400, detail="Invalid filename.")
+
+    safe_name = Path(raw_filename.strip().replace("\\", "/")).name
+    if not safe_name or safe_name in {".", ".."} or safe_name.startswith("."):
+        raise HTTPException(status_code=400, detail="Invalid filename.")
+
+    data_root = DATA_DIR.resolve()
+    target = (data_root / safe_name).resolve()
+    if target.parent != data_root:
+        raise HTTPException(status_code=400, detail="Invalid file path.")
+
+    return safe_name, target
+
+
+def _stage_upload_to_temp(file_obj: Any, data_dir: Path) -> Tuple[Path, str, int]:
+    """Stream an uploaded file to a hidden temp file in DATA_DIR while computing SHA-256."""
+    data_dir.mkdir(parents=True, exist_ok=True)
+    tmp_path = data_dir / f".{uuid.uuid4().hex}.upload.tmp"
+    hasher = hashlib.sha256()
+    total_bytes = 0
+
+    try:
+        file_obj.seek(0)
+    except Exception:
+        pass
+
+    try:
+        with tmp_path.open("wb") as buffer:
+            while True:
+                chunk = file_obj.read(65536)
+                if not chunk:
+                    break
+                buffer.write(chunk)
+                hasher.update(chunk)
+                total_bytes += len(chunk)
+
+        if total_bytes == 0:
+            raise ValueError("Uploaded file is empty.")
+
+        return tmp_path, hasher.hexdigest(), total_bytes
+    except Exception:
+        tmp_path.unlink(missing_ok=True)
+        raise
+
+
+def _cleanup_temp_file(tmp_path: Optional[Path]) -> None:
+    """Safely remove a staged temporary file if it still exists."""
+    if tmp_path is not None:
+        tmp_path.unlink(missing_ok=True)
+
+
 @app.get("/api/stats")
 def get_system_stats() -> Dict[str, Any]:
     """Return real-time telemetry from Qdrant vector database and system configuration."""
@@ -122,8 +200,7 @@ def get_system_stats() -> Dict[str, Any]:
     vector_store = get_vector_store()
 
     try:
-        col_info = vector_store.client.get_collection(vector_store.collection_name)
-        total_vectors = col_info.points_count or 0
+        total_vectors = vector_store.get_points_count()
     except Exception:
         total_vectors = 0
 
@@ -176,8 +253,9 @@ def get_system_stats() -> Dict[str, Any]:
 
 @app.get("/api/documents")
 def list_documents() -> List[Dict[str, Any]]:
-    """Scan data/ folder and check indexing status against Qdrant SHA-256 hashes."""
+    """Scan data/ folder and check indexing and background job status."""
     vector_store = get_vector_store()
+    job_manager = get_ingestion_job_manager()
     documents = []
 
     for file_path in sorted(DATA_DIR.iterdir(), key=lambda p: p.stat().st_mtime, reverse=True):
@@ -188,6 +266,14 @@ def list_documents() -> List[Dict[str, Any]]:
             doc_hash = compute_file_sha256(str(file_path))
             is_indexed = vector_store.has_doc_hash(doc_hash)
             size_kb = round(file_path.stat().st_size / 1024, 1)
+            latest_job = job_manager.get_latest_job_for_document(file_path.name, doc_hash=doc_hash)
+
+            if latest_job and latest_job["status"] in {"queued", "running", "error"}:
+                ingest_status = latest_job["status"]
+            elif is_indexed:
+                ingest_status = "indexed"
+            else:
+                ingest_status = "unindexed"
 
             documents.append({
                 "filename": file_path.name,
@@ -195,6 +281,8 @@ def list_documents() -> List[Dict[str, Any]]:
                 "doc_hash": doc_hash,
                 "doc_hash_short": f"{doc_hash[:8]}...{doc_hash[-8:]}",
                 "is_indexed": is_indexed,
+                "ingest_status": ingest_status,
+                "ingest_job": latest_job,
                 "path": str(file_path),
             })
         except Exception as e:
@@ -204,6 +292,8 @@ def list_documents() -> List[Dict[str, Any]]:
                 "doc_hash": "error",
                 "doc_hash_short": "error",
                 "is_indexed": False,
+                "ingest_status": "error",
+                "ingest_job": None,
                 "error": str(e),
             })
 
@@ -211,67 +301,140 @@ def list_documents() -> List[Dict[str, Any]]:
 
 
 @app.post("/api/ingest")
-def ingest_document(payload: IngestPayload) -> Dict[str, Any]:
-    """Ingest a specific file located in data/ directory."""
-    safe_filename = Path(payload.filename).name
-    target_file = DATA_DIR / safe_filename
-    if not target_file.exists():
+def ingest_document(payload: IngestPayload, response: Response, wait: bool = False) -> Dict[str, Any]:
+    """Queue a file located in data/ for background ingestion (or wait synchronously if wait=true)."""
+    safe_filename, target_file = _resolve_data_file(payload.filename)
+    if not target_file.exists() or not target_file.is_file():
         raise HTTPException(status_code=404, detail=f"File '{safe_filename}' not found in data/ directory.")
 
-    try:
-        pipeline = IngestionPipeline(vector_store=_SHARED_VECTOR_STORE)
-        result = pipeline.ingest_file(str(target_file), force_reindex=payload.force_reindex)
+    doc_hash = compute_file_sha256(str(target_file))
+    job_manager = get_ingestion_job_manager()
+    job, created = job_manager.enqueue(
+        str(target_file),
+        doc_hash=doc_hash,
+        force_reindex=payload.force_reindex,
+    )
 
+    if wait:
+        completed = job_manager.wait_for_job(job["job_id"]) or job
+        if completed["status"] == "error":
+            raise HTTPException(status_code=500, detail=completed.get("error") or completed.get("message") or "Ingestion failed.")
         return {
-            "status": result.status,
-            "source_file": result.source_file,
-            "doc_hash": result.doc_hash,
-            "chunk_count": result.chunk_count,
-            "message": result.message,
+            "status": completed["status"],
+            "stage": completed["stage"],
+            "job_id": completed["job_id"],
+            "source_file": completed["source_file"],
+            "filename": safe_filename,
+            "doc_hash": completed["doc_hash"],
+            "chunk_count": completed["chunk_count"] or 0,
+            "deduplicated": not created,
+            "message": completed["message"],
         }
-    except Exception as e:
-        raise HTTPException(status_code=500, detail=f"Ingestion failed: {str(e)}")
+
+    response.status_code = status.HTTP_202_ACCEPTED
+    return {
+        "status": job["status"],
+        "stage": job["stage"],
+        "job_id": job["job_id"],
+        "source_file": str(target_file),
+        "filename": safe_filename,
+        "doc_hash": doc_hash,
+        "chunk_count": job["chunk_count"] or 0,
+        "deduplicated": not created,
+        "message": job["message"],
+    }
+
+
+@app.get("/api/ingest/jobs")
+def list_ingestion_jobs(active_only: bool = False) -> Dict[str, Any]:
+    """Return active or recently completed background ingestion jobs."""
+    job_manager = get_ingestion_job_manager()
+    return {"jobs": job_manager.list_jobs(active_only=active_only)}
+
+
+@app.get("/api/ingest/jobs/{job_id}")
+def get_ingestion_job(job_id: str) -> Dict[str, Any]:
+    """Return status and stage telemetry for a specific background ingestion job."""
+    job_manager = get_ingestion_job_manager()
+    job = job_manager.get_job(job_id)
+    if not job:
+        raise HTTPException(status_code=404, detail=f"Ingestion job '{job_id}' not found.")
+    return job
 
 
 @app.post("/api/upload")
-async def upload_document(file: UploadFile = File(...), auto_ingest: bool = True) -> Dict[str, Any]:
-    """Upload a document to data/ directory with optional immediate ingestion."""
-    safe_filename = Path(file.filename).name if file.filename else "uploaded_file"
-    destination = DATA_DIR / safe_filename
-    with destination.open("wb") as buffer:
-        shutil.copyfileobj(file.file, buffer)
+async def upload_document(
+    response: Response,
+    file: UploadFile = File(...),
+    auto_ingest: bool = True,
+) -> Dict[str, Any]:
+    """Save an uploaded document to data/ without blocking and queue background ingestion."""
+    safe_filename, destination = _resolve_data_file(file.filename)
+    tmp_path: Optional[Path] = None
 
-    doc_hash = compute_file_sha256(str(destination))
-
-
-    if auto_ingest:
+    try:
         try:
-            pipeline = IngestionPipeline(vector_store=_SHARED_VECTOR_STORE)
-            result = pipeline.ingest_file(str(destination), force_reindex=False)
+            tmp_path, doc_hash, _ = await run_in_threadpool(_stage_upload_to_temp, file.file, DATA_DIR)
+        except ValueError as err:
+            raise HTTPException(status_code=400, detail=str(err))
+
+        job_manager = get_ingestion_job_manager()
+        active_job = job_manager.has_active_job_for_path(str(destination))
+        if active_job is not None:
+            if auto_ingest and active_job.get("doc_hash") == doc_hash:
+                response.status_code = status.HTTP_202_ACCEPTED
+                return {
+                    "uploaded": True,
+                    "filename": safe_filename,
+                    "doc_hash": doc_hash,
+                    "job_id": active_job["job_id"],
+                    "ingest_status": active_job["status"],
+                    "ingest_stage": active_job["stage"],
+                    "chunk_count": None,
+                    "deduplicated": True,
+                    "message": f"'{safe_filename}' is already {active_job['status']} for background ingestion.",
+                }
+            raise HTTPException(
+                status_code=409,
+                detail=f"File '{safe_filename}' is currently {active_job['status']} for ingestion; wait for completion before overwriting.",
+            )
+
+        await run_in_threadpool(os.replace, tmp_path, destination)
+        tmp_path = None
+
+        if auto_ingest:
+            job, created = job_manager.enqueue(
+                str(destination),
+                doc_hash=doc_hash,
+                force_reindex=False,
+            )
+            response.status_code = status.HTTP_202_ACCEPTED
             return {
                 "uploaded": True,
-                "filename": file.filename,
+                "filename": safe_filename,
                 "doc_hash": doc_hash,
-                "ingest_status": result.status,
-                "chunk_count": result.chunk_count,
-                "message": result.message,
-            }
-        except Exception as e:
-            return {
-                "uploaded": True,
-                "filename": file.filename,
-                "doc_hash": doc_hash,
-                "ingest_status": "error",
-                "message": f"Uploaded, but indexing failed: {str(e)}",
+                "job_id": job["job_id"],
+                "ingest_status": job["status"],
+                "ingest_stage": job["stage"],
+                "chunk_count": None,
+                "deduplicated": not created,
+                "message": job["message"],
             }
 
-    return {
-        "uploaded": True,
-        "filename": file.filename,
-        "doc_hash": doc_hash,
-        "ingest_status": "unindexed",
-        "message": "Uploaded to data/ directory successfully.",
-    }
+        return {
+            "uploaded": True,
+            "filename": safe_filename,
+            "doc_hash": doc_hash,
+            "job_id": None,
+            "ingest_status": "unindexed",
+            "ingest_stage": None,
+            "chunk_count": None,
+            "deduplicated": False,
+            "message": "Uploaded to data/ directory successfully.",
+        }
+    finally:
+        if tmp_path is not None:
+            await run_in_threadpool(_cleanup_temp_file, tmp_path)
 
 
 def _iter_query_events(question: str, stream_answer: bool):

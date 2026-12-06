@@ -1,3 +1,4 @@
+from contextlib import nullcontext
 import logging
 import os
 import threading
@@ -72,6 +73,17 @@ class QdrantVectorStore:
             self.ensure_collection()
             self._initialized = True
 
+    def _local_guard(self):
+        """Serialize embedded local Qdrant client calls across worker and request threads."""
+        return nullcontext() if self.is_remote else self._lock
+
+    def get_points_count(self, collection_name: Optional[str] = None) -> int:
+        """Return total indexed point count safely across local and remote modes."""
+        target_collection = collection_name or self.collection_name
+        with self._local_guard():
+            col_info = self.client.get_collection(collection_name=target_collection)
+            return col_info.points_count or 0
+
     def ensure_collection(
         self,
         collection_name: Optional[str] = None,
@@ -85,42 +97,43 @@ class QdrantVectorStore:
         target_collection = collection_name or self.collection_name
         target_dim = vector_dim or self.vector_dim
 
-        if self.client.collection_exists(collection_name=target_collection):
-            try:
-                col_info = self.client.get_collection(collection_name=target_collection)
-                vectors_cfg = col_info.config.params.vectors
-                existing_dim = getattr(vectors_cfg, "size", None)
-                if existing_dim is None and isinstance(vectors_cfg, dict):
-                    existing_dim = getattr(next(iter(vectors_cfg.values())), "size", None)
+        with self._lock:
+            if self.client.collection_exists(collection_name=target_collection):
+                try:
+                    col_info = self.client.get_collection(collection_name=target_collection)
+                    vectors_cfg = col_info.config.params.vectors
+                    existing_dim = getattr(vectors_cfg, "size", None)
+                    if existing_dim is None and isinstance(vectors_cfg, dict):
+                        existing_dim = getattr(next(iter(vectors_cfg.values())), "size", None)
 
-                if existing_dim is not None and existing_dim != target_dim:
-                    raise ValueError(
-                        f"Vector dimension mismatch for Qdrant collection '{target_collection}': "
-                        f"the existing collection uses {existing_dim} dimensions, but the configured "
-                        f"embedding model uses {target_dim}. Existing vectors were preserved. Restore "
-                        f"the previous embedding configuration, or re-embed the source documents into "
-                        f"a new collection before switching models."
-                    )
-            except ValueError:
-                raise
-            except Exception as e:
-                logger.warning(f"[QdrantVectorStore] Could not inspect collection '{target_collection}': {e}")
+                    if existing_dim is not None and existing_dim != target_dim:
+                        raise ValueError(
+                            f"Vector dimension mismatch for Qdrant collection '{target_collection}': "
+                            f"the existing collection uses {existing_dim} dimensions, but the configured "
+                            f"embedding model uses {target_dim}. Existing vectors were preserved. Restore "
+                            f"the previous embedding configuration, or re-embed the source documents into "
+                            f"a new collection before switching models."
+                        )
+                except ValueError:
+                    raise
+                except Exception as e:
+                    logger.warning(f"[QdrantVectorStore] Could not inspect collection '{target_collection}': {e}")
 
-        if not self.client.collection_exists(collection_name=target_collection):
-            self.client.create_collection(
-                collection_name=target_collection,
-                vectors_config=models.VectorParams(
-                    size=target_dim,
-                    distance=models.Distance.COSINE,
-                ),
-            )
-            # Create payload keyword index only in server mode (local disk mode does not need/support it)
-            if self.is_remote:
-                self.client.create_payload_index(
+            if not self.client.collection_exists(collection_name=target_collection):
+                self.client.create_collection(
                     collection_name=target_collection,
-                    field_name="doc_hash",
-                    field_schema=models.PayloadSchemaType.KEYWORD,
+                    vectors_config=models.VectorParams(
+                        size=target_dim,
+                        distance=models.Distance.COSINE,
+                    ),
                 )
+                # Create payload keyword index only in server mode (local disk mode does not need/support it)
+                if self.is_remote:
+                    self.client.create_payload_index(
+                        collection_name=target_collection,
+                        field_name="doc_hash",
+                        field_schema=models.PayloadSchemaType.KEYWORD,
+                    )
 
     def has_doc_hash(
         self,
@@ -129,19 +142,20 @@ class QdrantVectorStore:
     ) -> bool:
         """Check if any chunks associated with doc_hash already exist in the store."""
         target_collection = collection_name or self.collection_name
-        result = self.client.count(
-            collection_name=target_collection,
-            count_filter=models.Filter(
-                must=[
-                    models.FieldCondition(
-                        key="doc_hash",
-                        match=models.MatchValue(value=doc_hash),
-                    )
-                ]
-            ),
-            exact=True,
-        )
-        return result.count > 0
+        with self._local_guard():
+            result = self.client.count(
+                collection_name=target_collection,
+                count_filter=models.Filter(
+                    must=[
+                        models.FieldCondition(
+                            key="doc_hash",
+                            match=models.MatchValue(value=doc_hash),
+                        )
+                    ]
+                ),
+                exact=True,
+            )
+            return result.count > 0
 
     def upsert_chunks(
         self,
@@ -160,8 +174,9 @@ class QdrantVectorStore:
         target_collection = collection_name or self.collection_name
         if vectors:
             actual_dim = len(vectors[0])
-            if actual_dim != self.vector_dim:
-                self.vector_dim = actual_dim
+            with self._lock:
+                if actual_dim != self.vector_dim:
+                    self.vector_dim = actual_dim
             self.ensure_collection(collection_name=target_collection, vector_dim=actual_dim)
 
         points: List[models.PointStruct] = []
@@ -189,11 +204,12 @@ class QdrantVectorStore:
                 )
             )
 
-        self.client.upsert(
-            collection_name=target_collection,
-            points=points,
-            wait=True,
-        )
+        with self._local_guard():
+            self.client.upsert(
+                collection_name=target_collection,
+                points=points,
+                wait=True,
+            )
 
     @traceable(
         run_type="retriever",
@@ -211,25 +227,26 @@ class QdrantVectorStore:
         """Perform dense vector cosine similarity search."""
         target_collection = collection_name or self.collection_name
 
-        try:
-            # Modern query_points API
-            response = self.client.query_points(
-                collection_name=target_collection,
-                query=query_vector,
-                limit=top_k,
-                score_threshold=score_threshold,
-                with_payload=True,
-            )
-            scored_points = response.points
-        except (AttributeError, TypeError):
-            # Fallback to search API for older client bindings
-            scored_points = self.client.search(
-                collection_name=target_collection,
-                query_vector=query_vector,
-                limit=top_k,
-                score_threshold=score_threshold,
-                with_payload=True,
-            )
+        with self._local_guard():
+            try:
+                # Modern query_points API
+                response = self.client.query_points(
+                    collection_name=target_collection,
+                    query=query_vector,
+                    limit=top_k,
+                    score_threshold=score_threshold,
+                    with_payload=True,
+                )
+                scored_points = response.points
+            except (AttributeError, TypeError):
+                # Fallback to search API for older client bindings
+                scored_points = self.client.search(
+                    collection_name=target_collection,
+                    query_vector=query_vector,
+                    limit=top_k,
+                    score_threshold=score_threshold,
+                    with_payload=True,
+                )
 
         retrieved: List[DocumentChunk] = []
         for point in scored_points:
@@ -256,26 +273,28 @@ class QdrantVectorStore:
             must_not.append(
                 models.FieldCondition(key="chunk_id", match=models.MatchAny(any=exclude_chunk_ids))
         )
-        self.client.delete(
-            collection_name=collection_name or self.collection_name,
-            points_selector=models.FilterSelector(
-                filter=models.Filter(
-                    must=[
-                        models.FieldCondition(
-                            key="doc_hash",
-                            match=models.MatchValue(value=doc_hash),
-                        )
-                    ],
-                    must_not=must_not or None,
-                )
-            ),
-            wait=True,
-        )
+        with self._local_guard():
+            self.client.delete(
+                collection_name=collection_name or self.collection_name,
+                points_selector=models.FilterSelector(
+                    filter=models.Filter(
+                        must=[
+                            models.FieldCondition(
+                                key="doc_hash",
+                                match=models.MatchValue(value=doc_hash),
+                            )
+                        ],
+                        must_not=must_not or None,
+                    )
+                ),
+                wait=True,
+            )
 
     def close(self) -> None:
         """Explicitly close the Qdrant local storage connection."""
         try:
-            self.client.close()
+            with self._lock:
+                self.client.close()
         except Exception:
             pass
 
