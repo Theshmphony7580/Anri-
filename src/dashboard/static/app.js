@@ -22,6 +22,9 @@ document.addEventListener("DOMContentLoaded", () => {
   const queryInput = document.getElementById("queryInput");
   const submitQueryBtn = document.getElementById("submitQueryBtn");
   const executionTimer = document.getElementById("executionTimer");
+  const clockStatus = document.getElementById("clockStatus");
+  const clockTtft = document.getElementById("clockTtft");
+  const clockTotal = document.getElementById("clockTotal");
 
   // Circuit Nodes
   const nodeTriage = document.getElementById("nodeTriage");
@@ -403,6 +406,30 @@ document.addEventListener("DOMContentLoaded", () => {
   // =========================================================================
   // Query Console & State Machine Execution
   // =========================================================================
+  function formatClockSeconds(ms) {
+    if (typeof ms !== "number" || !Number.isFinite(ms)) return "--";
+    return `${(Math.max(0, ms) / 1000).toFixed(2)}s`;
+  }
+
+  function setExecutionClock(mode, statusLabel, ttftMs, totalMs) {
+    if (!executionTimer) return;
+    executionTimer.className = `execution-clock mono is-${mode}`;
+
+    const ttftText = formatClockSeconds(ttftMs);
+    const totalText = formatClockSeconds(totalMs);
+
+    if (clockStatus && clockTtft && clockTotal) {
+      clockStatus.textContent = statusLabel;
+      clockTtft.textContent = ttftText;
+      const hasTtft = typeof ttftMs === "number" && Number.isFinite(ttftMs);
+      clockTtft.classList.toggle("is-stopped", hasTtft);
+      clockTtft.classList.toggle("is-empty", !hasTtft);
+      clockTotal.textContent = totalText;
+    } else {
+      executionTimer.textContent = `${statusLabel} (${ttftText} / ${totalText})`;
+    }
+  }
+
   queryForm.addEventListener("submit", async (e) => {
     e.preventDefault();
     const question = queryInput.value.trim();
@@ -411,13 +438,18 @@ document.addEventListener("DOMContentLoaded", () => {
     submitQueryBtn.disabled = true;
     resetCircuitState();
 
-    // Start stopwatch
-    let startTime = Date.now();
-    executionTimer.textContent = "IN-FLIGHT (0.0s)";
+    // Start stopwatch (first streamed word counter stops on first token; total runs until completion)
+    const startTime = performance.now();
+    let firstTokenTimeMs = null;
+    setExecutionClock("inflight", "IN-FLIGHT", 0, 0);
     const timerInterval = setInterval(() => {
-      const elapsed = ((Date.now() - startTime) / 1000).toFixed(1);
-      executionTimer.textContent = `IN-FLIGHT (${elapsed}s)`;
-    }, 100);
+      const elapsedMs = performance.now() - startTime;
+      if (firstTokenTimeMs === null) {
+        setExecutionClock("inflight", "IN-FLIGHT", elapsedMs, elapsedMs);
+      } else {
+        setExecutionClock("streaming", "STREAMING", firstTokenTimeMs, elapsedMs);
+      }
+    }, 50);
 
     // Set initial triage node active
     if (nodeTriage) {
@@ -479,11 +511,16 @@ document.addEventListener("DOMContentLoaded", () => {
             if (event.event === "token") {
               if (event.token) {
                 streamedAnswer += event.token;
+                if (firstTokenTimeMs === null && streamedAnswer.trim().length > 0) {
+                  firstTokenTimeMs = Math.max(0, performance.now() - startTime);
+                  setExecutionClock("streaming", "STREAMING", firstTokenTimeMs, firstTokenTimeMs);
+                }
                 renderStreamingAnswer(streamedAnswer);
                 await new Promise(resolve => requestAnimationFrame(resolve));
               }
             } else if (event.event === "complete") {
-              renderExecutionTrace(event.trace);
+              clearInterval(timerInterval);
+              renderExecutionTrace(event.trace, firstTokenTimeMs);
               completed = true;
             } else if (event.event === "error") {
               throw new Error(event.detail || "Query execution failed.");
@@ -500,7 +537,8 @@ document.addEventListener("DOMContentLoaded", () => {
 
     } catch (err) {
       clearInterval(timerInterval);
-      executionTimer.textContent = "EXECUTION ERROR";
+      const errorElapsedMs = Math.max(0, performance.now() - startTime);
+      setExecutionClock("error", "EXECUTION ERROR", firstTokenTimeMs, errorElapsedMs);
       const hasPartial = streamedAnswer.trim().length > 0;
       markCircuitError(hasPartial);
 
@@ -515,6 +553,7 @@ document.addEventListener("DOMContentLoaded", () => {
         outputBody.innerHTML = `<p class="mono text-red">ERROR: ${escapeHtml(err.message)}</p>`;
       }
     } finally {
+      clearInterval(timerInterval);
       submitQueryBtn.disabled = false;
     }
   });
@@ -557,6 +596,7 @@ document.addEventListener("DOMContentLoaded", () => {
     metricGenerate.textContent = "IDLE";
     metricRewrite.textContent = "RETRY: 0/2";
 
+    setExecutionClock("ready", "READY", null, null);
     gaugeFill.style.width = "0%";
     confidenceReadout.textContent = `0.00 / ${systemThreshold.toFixed(2)} [IN-FLIGHT]`;
     outputBody.classList.remove("is-streaming");
@@ -566,8 +606,15 @@ document.addEventListener("DOMContentLoaded", () => {
     chunkBadge.textContent = "0 CHUNKS";
   }
 
-  function renderExecutionTrace(trace) {
-    executionTimer.textContent = `COMPLETED (${(trace.total_latency_ms / 1000).toFixed(2)}s)`;
+  function renderExecutionTrace(trace, clientFirstTokenMs = null) {
+    const totalMs = Number(trace.total_latency_ms ?? 0);
+    const hasServerTtft = trace.first_token_latency_ms !== null && trace.first_token_latency_ms !== undefined;
+    const ttftMs = hasServerTtft
+      ? Number(trace.first_token_latency_ms)
+      : (clientFirstTokenMs !== null && clientFirstTokenMs !== undefined
+          ? Math.min(Number(clientFirstTokenMs), totalMs)
+          : null);
+    setExecutionClock("completed", "COMPLETED", ttftMs, totalMs);
     outputLatency.textContent = `${trace.total_latency_ms} ms`;
 
     // 1. Update Circuit Blocks

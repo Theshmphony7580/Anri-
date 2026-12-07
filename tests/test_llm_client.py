@@ -686,6 +686,51 @@ class ServerQueryErrorMappingTests(unittest.TestCase):
                 ],
             )
 
+    def test_api_query_stream_records_first_token_latency_and_none_without_tokens(self) -> None:
+        class _StreamingGraph:
+            def stream(self, *args, **kwargs):
+                yield ("updates", {"triage": {"intent": "direct"}})
+                yield ("custom", {"type": "answer_token", "token": "   \n"})
+                yield ("custom", {"type": "answer_token", "token": "Hello"})
+                yield ("custom", {"type": "answer_token", "token": " world"})
+                yield (
+                    "updates",
+                    {"direct_generate": {"answer": "Hello world", "confidence_score": 1.0, "retrieved_chunks": []}},
+                )
+
+        class _NoTokenGraph:
+            def stream(self, *args, **kwargs):
+                yield ("updates", {"triage": {"intent": "retrieval"}})
+                yield ("updates", {"generate": {"answer": "Refusal message"}})
+
+        with TestClient(server_mod.app) as client:
+            with patch.object(server_mod, "get_rag_graph", return_value=_StreamingGraph()):
+                res_stream = client.post("/api/query/stream", json={"question": "Hi"})
+            self.assertEqual(res_stream.status_code, 200)
+            stream_events = _parse_sse_events(res_stream.text)
+            self.assertEqual(
+                [ev for ev in stream_events if ev["event"] == "token"],
+                [
+                    {"event": "token", "token": "   \n"},
+                    {"event": "token", "token": "Hello"},
+                    {"event": "token", "token": " world"},
+                ],
+            )
+            complete_ev = next(ev for ev in stream_events if ev["event"] == "complete")
+            trace = complete_ev["trace"]
+            self.assertIsNotNone(trace["first_token_latency_ms"])
+            self.assertGreaterEqual(trace["first_token_latency_ms"], 0.0)
+            self.assertLessEqual(trace["first_token_latency_ms"], trace["total_latency_ms"])
+
+            with patch.object(server_mod, "get_rag_graph", return_value=_NoTokenGraph()):
+                res_no_tokens = client.post("/api/query/stream", json={"question": "Unknown"})
+                res_sync = client.post("/api/query", json={"question": "Unknown"})
+            self.assertEqual(res_no_tokens.status_code, 200)
+            no_tok_events = _parse_sse_events(res_no_tokens.text)
+            self.assertIsNone(no_tok_events[-1]["trace"]["first_token_latency_ms"])
+            self.assertEqual(res_sync.status_code, 200)
+            self.assertIsNone(res_sync.json()["first_token_latency_ms"])
+
 
 if __name__ == "__main__":
     unittest.main()
