@@ -208,8 +208,72 @@ body {
   display: flex;
   justify-content: space-between;
   align-items: center;
+  flex-wrap: wrap;
+  gap: 8px 14px;
   border-bottom: 1px solid var(--border-hairline);
   padding-bottom: 12px;
+}
+
+.execution-clock {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 14px;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+  color: var(--text-primary);
+}
+
+.clock-counters {
+  color: var(--text-secondary);
+}
+
+.clock-sep {
+  color: var(--text-muted);
+}
+
+.execution-clock.is-ready .clock-status {
+  color: var(--text-secondary);
+}
+
+.execution-clock.is-ready .clock-val {
+  color: var(--text-muted);
+}
+
+.execution-clock.is-inflight .clock-status,
+.execution-clock.is-inflight .clock-ttft {
+  color: var(--telemetry-ice);
+}
+
+.execution-clock.is-streaming .clock-status,
+.execution-clock.is-streaming .clock-total {
+  color: var(--telemetry-ice);
+}
+
+.execution-clock.is-streaming .clock-ttft,
+.execution-clock.is-completed .clock-ttft.is-stopped,
+.execution-clock.is-error .clock-ttft.is-stopped {
+  color: var(--telemetry-emerald);
+  font-weight: 700;
+}
+
+.execution-clock.is-completed .clock-status,
+.execution-clock.is-completed .clock-total {
+  color: var(--text-primary);
+}
+
+.execution-clock.is-completed .clock-ttft.is-empty {
+  color: var(--text-muted);
+  font-weight: 400;
+}
+
+.execution-clock.is-error .clock-status,
+.execution-clock.is-error .clock-total {
+  color: var(--telemetry-red);
+}
+
+.execution-clock.is-error .clock-ttft.is-empty {
+  color: var(--text-muted);
 }
 
 .panel-title-group {

@@ -116,7 +116,10 @@
             <span class="panel-icon">⚡</span>
             <h2 class="panel-title">LANGGRAPH REASONING STATE MACHINE</h2>
           </div>
-          <div class="execution-clock mono" id="executionTimer">READY</div>
+          <div class="execution-clock mono is-ready" id="executionTimer" title="Execution status (First streamed word / Complete response)">
+            <span class="clock-status" id="clockStatus">READY</span>
+            <span class="clock-counters" id="clockCounters">(<span class="clock-val clock-ttft" id="clockTtft" title="Time until first streamed word arrives">--</span><span class="clock-sep"> / </span><span class="clock-val clock-total" id="clockTotal" title="Total time until complete response">--</span>)</span>
+          </div>
         </div>
 
         <!-- Query Input Bar -->

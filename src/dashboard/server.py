@@ -446,7 +446,8 @@ def _iter_query_events(question: str, stream_answer: bool):
     Execute the graph and emit answer token events followed by the completed query trace.
     """
     settings = get_settings()
-    start_time = time.time()
+    start_perf = time.perf_counter()
+    first_token_latency_ms: Optional[float] = None
 
     graph = get_rag_graph()
     initial_state: RAGState = {
@@ -463,7 +464,7 @@ def _iter_query_events(question: str, stream_answer: bool):
 
     state = dict(initial_state)
     steps_trace: List[Dict[str, Any]] = []
-    step_start = time.time()
+    step_start = time.perf_counter()
 
     # Stream through real LangGraph state machine execution transitions
     run_config = build_langgraph_run_config(
@@ -479,12 +480,15 @@ def _iter_query_events(question: str, stream_answer: bool):
     ):
         if mode == "custom":
             if stream_answer and step_output.get("type") == "answer_token":
-                yield {"event": "token", "token": step_output.get("token", "")}
+                token_text = step_output.get("token", "")
+                if first_token_latency_ms is None and isinstance(token_text, str) and token_text.strip():
+                    first_token_latency_ms = round((time.perf_counter() - start_perf) * 1000, 1)
+                yield {"event": "token", "token": token_text}
             continue
 
         for node_name, node_update in step_output.items():
-            duration_ms = round((time.time() - step_start) * 1000, 1)
-            step_start = time.time()
+            duration_ms = round((time.perf_counter() - step_start) * 1000, 1)
+            step_start = time.perf_counter()
             state.update(node_update)
 
             if node_name == "triage":
@@ -554,7 +558,7 @@ def _iter_query_events(question: str, stream_answer: bool):
                     "duration_ms": duration_ms,
                 })
 
-    total_latency_ms = round((time.time() - start_time) * 1000, 1)
+    total_latency_ms = round((time.perf_counter() - start_perf) * 1000, 1)
 
     # Format chunks for inspection drawer
     formatted_chunks = []
@@ -582,6 +586,7 @@ def _iter_query_events(question: str, stream_answer: bool):
         "threshold": settings.CONFIDENCE_THRESHOLD,
         "passed": is_passed,
         "retries_count": state.get("retry_count", 0),
+        "first_token_latency_ms": first_token_latency_ms,
         "total_latency_ms": total_latency_ms,
         "steps_trace": steps_trace,
         "retrieved_chunks": formatted_chunks,
