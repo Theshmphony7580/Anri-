@@ -124,7 +124,7 @@ anri/
     ├── schemas.py                     # DocumentChunk, QueryRequest, QueryResponse contracts
     ├── agent/
     │   ├── graph.py                   # LangGraph StateGraph assembly & compilation
-    │   ├── llm.py                     # REST inference & SSE streaming client (Groq / Gemini)
+    │   ├── llm.py                     # Pooled fail-loud REST & SSE streaming client (Groq / Gemini)
     │   ├── nodes.py                   # Node executors (triage, retrieve, rerank, grade, rewrite, generate)
     │   ├── prompts.py                 # Grounding, grading, rewriting, and triage prompts
     │   ├── reranker.py                # Pooled JinaReranker (/v1/rerank) singleton
@@ -339,7 +339,7 @@ All settings are defined in [`src/config.py`](src/config.py):
 | `PARSE_CACHE_DIR` | string | `"./cache/parsed"` | Directory storing cached pre-chunk document JSON files. |
 | `CONFIDENCE_THRESHOLD` | float | `0.70` | Minimum `grade_node` score (`0.0–1.0`) required to generate an answer. |
 | `RETRIEVAL_TOP_K` | int | `5` | Number of top reranked chunks passed to `grade_node` and `generate_node`. |
-| `ALLOW_MOCK_FALLBACK` | bool | `false` | Never affects embeddings (which always fail fast); gates offline mock fallback in `reranker.py` / `vision.py`. |
+| `ALLOW_MOCK_FALLBACK` | bool | `false` | Never affects `LLMClient` or embeddings (which always fail loudly); gates optional offline fallback only in `reranker.py` / `vision.py`. |
 | `ANRI_ENV` | string | `"development"` | Runtime environment tag (`development`, `staging`, `production`) attached to LangSmith traces and `/api/stats`. |
 | `LANGSMITH_TRACING` | bool | `false` | Enables persistent LangSmith tracing for LangGraph nodes, LLM calls, embeddings, Qdrant search, and reranking. |
 | `LANGSMITH_API_KEY` | string | `None` | LangSmith API key used locally via `.env` or in deployed host secrets. |
@@ -353,7 +353,7 @@ All settings are defined in [`src/config.py`](src/config.py):
 
 Incoming questions enter `triage_node` (`TRIAGE_SYSTEM_PROMPT` in `src/agent/prompts.py`):
 - **Direct queries** (greetings, small talk, capability questions): Routed to `direct_generate_node` with `confidence_score = 1.0`, bypassing embeddings, Qdrant, and reranking.
-- **Technical / factual queries** (or triage errors): Routed to `retrieve_node`.
+- **Technical / factual queries** (or non-JSON triage output): Routed to `retrieve_node`. Configuration or provider failures (`LLMError`) propagate immediately without invoking retrieval.
 
 ### 2. Two-Stage Retrieval with Jina AI
 
@@ -389,8 +389,8 @@ Incoming questions enter `triage_node` (`TRIAGE_SYSTEM_PROMPT` in `src/agent/pro
 | `POST` | `/api/ingest` | Queues a file in `data/` for background ingestion (`202 Accepted` by default, or pass `?wait=true` to block). Payload: `{"filename": "doc.pdf", "force_reindex": false}`. |
 | `GET` | `/api/ingest/jobs` | Lists active and recently completed background ingestion jobs (supports `?active_only=true`). |
 | `GET` | `/api/ingest/jobs/{job_id}` | Returns status, stage (`deduplicating`/`parsing`/`embedding`/`upserting`), chunk count, and error telemetry for one job. |
-| `POST` | `/api/query` | Runs the LangGraph workflow synchronously and returns final answer, confidence, latency, `steps_trace`, and `retrieved_chunks`. Payload: `{"question": "..."}`. |
-| `POST` | `/api/query/stream` | Streams SSE events (`{"event": "token", ...}`, `{"event": "complete", "trace": ...}`, or `{"event": "error", ...}`). Payload: `{"question": "..."}`. |
+| `POST` | `/api/query` | Runs the LangGraph workflow synchronously and returns final answer, confidence, latency, `steps_trace`, and `retrieved_chunks` (maps blank questions to `400`, missing keys to `503`, `429` rate limits to `429`, and provider failures to `502`). Payload: `{"question": "..."}`. |
+| `POST` | `/api/query/stream` | Streams SSE events (`{"event": "token", ...}`, `{"event": "complete", "trace": ...}`, or structured `{"event": "error", "detail": ..., "partial": ...}`). Payload: `{"question": "..."}`. |
 
 ## Automated Testing
 

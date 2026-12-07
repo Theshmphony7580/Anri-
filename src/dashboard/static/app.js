@@ -431,6 +431,8 @@ document.addEventListener("DOMContentLoaded", () => {
       metricRerank.textContent = "STANDBY";
     }
 
+    let streamedAnswer = "";
+
     try {
       const res = await fetch("/api/query/stream", {
         method: "POST",
@@ -439,19 +441,33 @@ document.addEventListener("DOMContentLoaded", () => {
       });
 
       if (!res.ok) {
-        const errData = await res.json();
-        throw new Error(errData.detail || "Query execution failed.");
+        const rawErrText = await res.text();
+        let detail = `Query execution failed (HTTP ${res.status}).`;
+        if (rawErrText) {
+          try {
+            const errData = JSON.parse(rawErrText);
+            if (errData && errData.detail) {
+              detail = typeof errData.detail === "string" ? errData.detail : JSON.stringify(errData.detail);
+            }
+          } catch {
+            detail = rawErrText.trim().slice(0, 300) || detail;
+          }
+        }
+        throw new Error(detail);
+      }
+
+      if (!res.body) {
+        throw new Error("Streaming response body is unavailable.");
       }
 
       const reader = res.body.getReader();
       const decoder = new TextDecoder();
       let buffer = "";
-      let streamedAnswer = "";
       let completed = false;
 
       while (true) {
         const { value, done } = await reader.read();
-        buffer += decoder.decode(value, { stream: !done });
+        buffer += decoder.decode(value || new Uint8Array(), { stream: !done });
 
         let boundary = buffer.indexOf("\n\n");
         while (boundary !== -1) {
@@ -461,9 +477,11 @@ document.addEventListener("DOMContentLoaded", () => {
           if (dataLine) {
             const event = JSON.parse(dataLine.slice(5).trim());
             if (event.event === "token") {
-              streamedAnswer += event.token;
-              renderStreamingAnswer(streamedAnswer);
-              await new Promise(resolve => requestAnimationFrame(resolve));
+              if (event.token) {
+                streamedAnswer += event.token;
+                renderStreamingAnswer(streamedAnswer);
+                await new Promise(resolve => requestAnimationFrame(resolve));
+              }
             } else if (event.event === "complete") {
               renderExecutionTrace(event.trace);
               completed = true;
@@ -483,11 +501,50 @@ document.addEventListener("DOMContentLoaded", () => {
     } catch (err) {
       clearInterval(timerInterval);
       executionTimer.textContent = "EXECUTION ERROR";
-      outputBody.innerHTML = `<p class="mono text-red">ERROR: ${escapeHtml(err.message)}</p>`;
+      const hasPartial = streamedAnswer.trim().length > 0;
+      markCircuitError(hasPartial);
+
+      if (hasPartial) {
+        renderAnswerText(streamedAnswer);
+        const errNotice = document.createElement("p");
+        errNotice.className = "mono text-red";
+        errNotice.textContent = `ERROR: ${err.message}`;
+        outputBody.appendChild(errNotice);
+      } else {
+        outputBody.classList.remove("is-streaming");
+        outputBody.innerHTML = `<p class="mono text-red">ERROR: ${escapeHtml(err.message)}</p>`;
+      }
     } finally {
       submitQueryBtn.disabled = false;
     }
   });
+
+  function markCircuitError(isPartial) {
+    [nodeTriage, nodeRetrieve, nodeRerank, nodeGrade, nodeGenerate, nodeRewrite].forEach(node => {
+      if (!node) return;
+      if (node.classList.contains("active")) {
+        node.classList.remove("active");
+        node.classList.add("warn");
+      }
+      const metric = node.querySelector(".node-metric");
+      if (metric && (metric.textContent === "CLASSIFYING..." || metric.textContent === "IN-FLIGHT")) {
+        metric.textContent = isPartial ? "INTERRUPTED" : "ERROR";
+      }
+    });
+
+    if (isPartial && nodeGenerate) {
+      nodeGenerate.classList.remove("active");
+      nodeGenerate.classList.add("warn");
+      if (metricGenerate) {
+        metricGenerate.textContent = "STREAM ERROR";
+      }
+    }
+
+    confidenceReadout.textContent = `0.00 / ${systemThreshold.toFixed(2)} [ERROR]`;
+    if (chunksList && chunksList.textContent.trim() === "Fetching chunks...") {
+      chunksList.innerHTML = `<div class="chunk-empty mono">Execution interrupted before trace completion.</div>`;
+    }
+  }
 
   function resetCircuitState() {
     [nodeTriage, nodeRetrieve, nodeRerank, nodeGrade, nodeGenerate, nodeRewrite].forEach(n => {

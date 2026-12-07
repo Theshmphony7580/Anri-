@@ -8,6 +8,7 @@ Provides high-density REST endpoints for:
 """
 
 import hashlib
+import logging
 import os
 import json
 
@@ -46,8 +47,11 @@ from ingestion.embeddings import get_embedder
 from ingestion.parser import compute_file_sha256
 from dashboard.jobs import get_ingestion_job_manager
 from agent.reranker import get_reranker
+from agent.llm import LLMConfigurationError, LLMError, LLMProviderError
 from agent.graph import get_rag_graph, decide_next_step
 from agent.state import RAGState
+
+logger = logging.getLogger(__name__)
 
 
 @asynccontextmanager
@@ -586,6 +590,23 @@ def _iter_query_events(question: str, stream_answer: bool):
     yield {"event": "complete", "trace": response}
 
 
+def _validate_query_question(question: Optional[str]) -> str:
+    """Validate and strip user query text, rejecting empty payloads with HTTP 400."""
+    cleaned = (question or "").strip()
+    if not cleaned:
+        raise HTTPException(status_code=400, detail="Question must not be empty.")
+    return cleaned
+
+
+def _map_llm_error_status(err: LLMError) -> int:
+    """Map typed LLM failures to appropriate HTTP status codes."""
+    if isinstance(err, LLMConfigurationError):
+        return 503
+    if err.status_code == 429:
+        return 429
+    return 502
+
+
 def _collect_query_trace(question: str) -> Dict[str, Any]:
     for event in _iter_query_events(question, stream_answer=False):
         if event["event"] == "complete":
@@ -595,17 +616,53 @@ def _collect_query_trace(question: str) -> Dict[str, Any]:
 
 @app.post("/api/query")
 def execute_query_trace(payload: QueryPayload) -> Dict[str, Any]:
-    return _collect_query_trace(payload.question)
+    question = _validate_query_question(payload.question)
+    try:
+        return _collect_query_trace(question)
+    except LLMError as err:
+        logger.exception("[/api/query] LLM error during query execution (%s)", err.provider)
+        raise HTTPException(status_code=_map_llm_error_status(err), detail=str(err)) from err
+    except Exception as err:
+        logger.exception("[/api/query] Unexpected error during query execution")
+        raise HTTPException(
+            status_code=500,
+            detail="Unexpected error during query execution.",
+        ) from err
 
 
 @app.post("/api/query/stream")
 def execute_query_trace_stream(payload: QueryPayload) -> StreamingResponse:
+    question = _validate_query_question(payload.question)
+
     def event_stream():
+        emitted_tokens = False
         try:
-            for event in _iter_query_events(payload.question, stream_answer=True):
+            for event in _iter_query_events(question, stream_answer=True):
+                if event.get("event") == "token" and event.get("token"):
+                    emitted_tokens = True
                 yield f"data: {json.dumps(event)}\n\n"
+        except LLMError as err:
+            logger.exception(
+                "[/api/query/stream] LLM error during streaming query execution (%s)",
+                err.provider,
+            )
+            error_payload = {
+                "event": "error",
+                "detail": str(err),
+                "error_type": type(err).__name__,
+                "provider": err.provider,
+                "status_code": err.status_code,
+                "partial": emitted_tokens,
+            }
+            yield f"data: {json.dumps(error_payload)}\n\n"
         except Exception:
-            yield f"data: {json.dumps({'event': 'error', 'detail': 'Query execution failed.'})}\n\n"
+            logger.exception("[/api/query/stream] Unexpected error during streaming query execution")
+            error_payload = {
+                "event": "error",
+                "detail": "Unexpected error during query execution.",
+                "partial": emitted_tokens,
+            }
+            yield f"data: {json.dumps(error_payload)}\n\n"
 
     return StreamingResponse(
         event_stream(),

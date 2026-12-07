@@ -9,6 +9,7 @@ Nodes:
 
 import json
 import logging
+import math
 import re
 from typing import Any, Dict, Optional
 from langgraph.config import get_stream_writer
@@ -33,9 +34,17 @@ from agent.prompts import (
     format_chunk_context,
 )
 from agent.reranker import get_reranker
-from agent.llm import LLMClient
+from agent.llm import LLMClient, LLMError, LLMProviderError
 
 logger = logging.getLogger(__name__)
+
+def _close_owned_client(client: Any, injected_llm: Optional[LLMClient]) -> None:
+    """Close an implicitly created LLMClient to release its pooled httpx.Client."""
+    if injected_llm is None:
+        close_fn = getattr(client, "close", None)
+        if callable(close_fn):
+            close_fn()
+
 
 def triage_node(
     state: RAGState,
@@ -62,6 +71,9 @@ def triage_node(
             json_match = re.search(r"\{.*\}", raw_response, re.DOTALL)
             data = json.loads(json_match.group(0)) if json_match else {}
 
+        if not isinstance(data, dict):
+            data = {}
+
         intent = str(data.get("intent", "retrieval")).strip().lower()
         if intent not in ("direct", "retrieval"):
             intent = "retrieval"
@@ -69,9 +81,13 @@ def triage_node(
         reason = data.get("reason", "N/A")
         logger.info(f"[triage_node] Query intent classified as '{intent}'. (Reason: {reason})")
         return {"intent": intent}
+    except LLMError:
+        raise
     except Exception as e:
         logger.error(f"[triage_node] Intent classification failed ({e}). Defaulting to 'retrieval'.")
         return {"intent": "retrieval"}
+    finally:
+        _close_owned_client(client, llm)
 
 
 def retrieve_node(
@@ -141,7 +157,6 @@ def grade_node(
     """Grade relevance of retrieved chunks against the active question and assign confidence score."""
     question = state.get("rewritten_question") or state.get("question", "")
     chunks = state.get("retrieved_chunks", [])
-    client = llm or LLMClient()
 
     if not chunks:
         logger.info("[grade_node] Zero chunks retrieved; assigning baseline zero confidence.")
@@ -149,12 +164,16 @@ def grade_node(
 
     context_str = format_chunk_context(chunks)
     prompt = GRADE_USER_TEMPLATE.format(question=question, context=context_str)
+    client = llm or LLMClient()
 
-    raw_response = client.generate(
-        prompt=prompt,
-        system_prompt=GRADE_SYSTEM_PROMPT,
-        json_mode=True,
-    )
+    try:
+        raw_response = client.generate(
+            prompt=prompt,
+            system_prompt=GRADE_SYSTEM_PROMPT,
+            json_mode=True,
+        )
+    finally:
+        _close_owned_client(client, llm)
 
     # Robust JSON parsing with fallback regex extraction
     try:
@@ -169,7 +188,17 @@ def grade_node(
         else:
             data = {}
 
-    confidence = float(data.get("confidence", 0.0))
+    if not isinstance(data, dict):
+        data = {}
+
+    raw_confidence = data.get("confidence", 0.0)
+    try:
+        confidence = float(raw_confidence)
+    except (TypeError, ValueError):
+        logger.warning(f"[grade_node] Non-numeric confidence {raw_confidence!r}; defaulting to 0.0.")
+        confidence = 0.0
+    if not math.isfinite(confidence):
+        confidence = 0.0
     # Constrain confidence between 0.0 and 1.0
     confidence = max(0.0, min(1.0, confidence))
 
@@ -185,20 +214,25 @@ def rewrite_node(
     orig_question = state.get("question", "")
     current_retries = state.get("retry_count", 0) + 1
     client = llm or LLMClient()
-
     prompt = REWRITE_USER_TEMPLATE.format(
         question=orig_question,
         attempt_number=current_retries,
     )
 
-    rewritten_raw = client.generate(
-        prompt=prompt,
-        system_prompt=REWRITE_SYSTEM_PROMPT,
-        json_mode=False,
-    )
+    try:
+        rewritten_raw = client.generate(
+            prompt=prompt,
+            system_prompt=REWRITE_SYSTEM_PROMPT,
+            json_mode=False,
+        )
+    finally:
+        _close_owned_client(client, llm)
 
     # Sanitize reformulated query
     rewritten_clean = rewritten_raw.strip('"` \n\r\t')
+    if not rewritten_clean:
+        logger.warning("[rewrite_node] Empty rewrite returned; falling back to original question.")
+        rewritten_clean = orig_question
     logger.info(f"[rewrite_node] Retry #{current_retries}: '{orig_question}' -> '{rewritten_clean}'")
 
     return {
@@ -213,23 +247,33 @@ def _generate_answer(
     system_prompt: str,
     stream_answer: bool,
 ) -> str:
+    """Invoke LLM generation or token streaming and reject empty non-refusal outputs."""
+    provider = getattr(client, "provider", "") or "unknown"
     if not stream_answer:
-        return client.generate(
+        answer = client.generate(
             prompt=prompt,
             system_prompt=system_prompt,
             json_mode=False,
         )
+    else:
+        writer = get_stream_writer()
+        tokens = []
+        for token in client.stream(
+            prompt=prompt,
+            system_prompt=system_prompt,
+            json_mode=False,
+        ):
+            tokens.append(token)
+            writer({"type": "answer_token", "token": token})
+        answer = "".join(tokens)
 
-    writer = get_stream_writer()
-    tokens = []
-    for token in client.stream(
-        prompt=prompt,
-        system_prompt=system_prompt,
-        json_mode=False,
-    ):
-        tokens.append(token)
-        writer({"type": "answer_token", "token": token})
-    return "".join(tokens)
+    if not answer or not answer.strip():
+        raise LLMProviderError(
+            "LLM returned an empty response during answer generation.",
+            provider=provider,
+            retryable=False,
+        )
+    return answer
 
 
 def generate_node(
@@ -258,12 +302,15 @@ def generate_node(
     client = llm or LLMClient()
 
     prompt = GENERATE_USER_TEMPLATE.format(question=question, context=context_str)
-    answer = _generate_answer(
-        client=client,
-        prompt=prompt,
-        system_prompt=GENERATE_SYSTEM_PROMPT,
-        stream_answer=state.get("stream_answer", False),
-    )
+    try:
+        answer = _generate_answer(
+            client=client,
+            prompt=prompt,
+            system_prompt=GENERATE_SYSTEM_PROMPT,
+            stream_answer=state.get("stream_answer", False),
+        )
+    finally:
+        _close_owned_client(client, llm)
 
     return {"answer": answer}
 
@@ -277,12 +324,15 @@ def direct_generate_node(
     client = llm or LLMClient()
 
     prompt = DIRECT_GENERATE_USER_TEMPLATE.format(question=question)
-    answer = _generate_answer(
-        client=client,
-        prompt=prompt,
-        system_prompt=DIRECT_GENERATE_SYSTEM_PROMPT,
-        stream_answer=state.get("stream_answer", False),
-    )
+    try:
+        answer = _generate_answer(
+            client=client,
+            prompt=prompt,
+            system_prompt=DIRECT_GENERATE_SYSTEM_PROMPT,
+            stream_answer=state.get("stream_answer", False),
+        )
+    finally:
+        _close_owned_client(client, llm)
 
     logger.info("[direct_generate_node] Generated direct response (skipping vector retrieval).")
     return {

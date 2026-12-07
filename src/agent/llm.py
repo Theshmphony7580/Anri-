@@ -1,15 +1,18 @@
-"""Unified LLM inference client supporting Groq and Gemini with deterministic mock fallback.
+"""Unified fail-loud LLM inference client supporting Groq and Google Gemini.
 
 Features:
-- Seamless routing between Groq (Llama 3.3) and Gemini (Gemini 2.5 Flash).
-- Strict JSON mode support for reliable node decision making.
-- High-fidelity offline test mock when API keys are not provided.
+- Pooled thread-safe httpx.Client with bounded retries on transient errors.
+- Explicit typed configuration and provider errors without mock fallbacks.
+- Strict JSON mode and SSE streaming support for LangGraph execution nodes.
 """
 
 import json
 import logging
+import math
 import re
-from typing import Any, Dict, Iterator, Optional
+import threading
+import time
+from typing import Any, Callable, Dict, Iterator, List, Optional, Sequence, Tuple
 
 import httpx
 from langsmith import traceable
@@ -19,9 +22,96 @@ from observability import attach_llm_trace_metadata, format_llm_inputs, join_str
 
 logger = logging.getLogger(__name__)
 
+__all__ = [
+    "LLMError",
+    "LLMConfigurationError",
+    "LLMProviderError",
+    "LLMClient",
+]
+
+_BEARER_SECRET_RE = re.compile(r"(?i)(bearer\s+)[A-Za-z0-9._\-]+")
+_GOOG_HEADER_SECRET_RE = re.compile(r"(?i)(x-goog-api-key\s*[:=]\s*)\S+")
+_QUERY_SECRET_RE = re.compile(r"(?i)([?&](?:api_)?key=)[^&\s]+")
+
+
+class LLMError(RuntimeError):
+    """Base exception for LLM configuration and provider inference failures."""
+
+    def __init__(
+        self,
+        message: str,
+        provider: str = "",
+        status_code: Optional[int] = None,
+        retryable: bool = False,
+    ) -> None:
+        super().__init__(message)
+        self.provider = provider
+        self.status_code = status_code
+        self.retryable = retryable
+
+
+class LLMConfigurationError(LLMError, ValueError):
+    """Raised when the LLM provider is unsupported or its API key is missing."""
+
+
+class LLMProviderError(LLMError):
+    """Raised when an upstream LLM provider call fails or returns invalid output."""
+
+
+class _ModelNotFoundError(Exception):
+    """Internal sentinel used for Gemini HTTP 404 model-name fallback."""
+
+
+def _sanitize_error_detail(
+    detail: str,
+    secrets: Sequence[Optional[str]] = (),
+    max_len: int = 300,
+) -> str:
+    """Redact credentials and truncate upstream error text safely."""
+    sanitized = (detail or "").strip()
+    for secret in secrets:
+        token = (secret or "").strip()
+        if token:
+            sanitized = sanitized.replace(token, "[REDACTED]")
+    sanitized = _BEARER_SECRET_RE.sub(r"\1[REDACTED]", sanitized)
+    sanitized = _GOOG_HEADER_SECRET_RE.sub(r"\1[REDACTED]", sanitized)
+    sanitized = _QUERY_SECRET_RE.sub(r"\1[REDACTED]", sanitized)
+    if len(sanitized) > max_len:
+        return f"{sanitized[:max_len]}..."
+    return sanitized or "no error details"
+
+
+def _compute_retry_delay(
+    attempt: int,
+    response: Optional[httpx.Response] = None,
+    max_delay: float = 5.0,
+) -> float:
+    """Compute bounded retry backoff in seconds, honoring Retry-After up to max_delay."""
+    default_delay = min(1.0 * (attempt + 1), max_delay)
+    if response is None:
+        return default_delay
+    raw_header = response.headers.get("retry-after")
+    if raw_header is None:
+        return default_delay
+    try:
+        parsed = float(raw_header.strip())
+    except (TypeError, ValueError):
+        return default_delay
+    if not math.isfinite(parsed) or parsed < 0:
+        return default_delay
+    return min(parsed, max_delay)
+
 
 class LLMClient:
-    """Unified client for invoking Groq or Google Gemini chat inference."""
+    """Unified fail-loud client for invoking Groq or Google Gemini chat inference."""
+
+    _TIMEOUT_SECONDS = 45.0
+    _MAX_ATTEMPTS = 3
+    _MAX_RETRY_DELAY = 5.0
+    _RETRYABLE_STATUS = frozenset({429, 500, 502, 503, 504})
+    _GROQ_URL = "https://api.groq.com/openai/v1/chat/completions"
+    _GEMINI_BASE_URL = "https://generativelanguage.googleapis.com/v1beta/models"
+    _GEMINI_FALLBACK_MODELS = ("gemini-3.6-flash", "gemini-flash-latest", "gemini-1.5-flash")
 
     def __init__(
         self,
@@ -30,14 +120,78 @@ class LLMClient:
         groq_model: Optional[str] = None,
         gemini_api_key: Optional[str] = None,
         gemini_model: Optional[str] = None,
-    ):
+        http_client: Optional[httpx.Client] = None,
+    ) -> None:
         settings = get_settings()
-        self.provider = (provider or settings.LLM_PROVIDER).lower()
-        self.groq_api_key = groq_api_key or settings.GROQ_API_KEY
-        self.groq_model = groq_model or getattr(settings, "GROQ_MODEL", "qwen/qwen3.8-27b")
-        self.gemini_api_key = gemini_api_key or settings.GEMINI_API_KEY
-        self.gemini_model = gemini_model or settings.GEMINI_MODEL
+        raw_provider = provider if provider is not None else settings.LLM_PROVIDER
+        self.provider = (raw_provider or "").strip().lower()
+        self.groq_api_key = groq_api_key if groq_api_key is not None else settings.GROQ_API_KEY
+        self.groq_model = (
+            (groq_model if groq_model is not None else getattr(settings, "GROQ_MODEL", "qwen/qwen3.8-27b"))
+            or "qwen/qwen3.8-27b"
+        )
+        self.gemini_api_key = gemini_api_key if gemini_api_key is not None else settings.GEMINI_API_KEY
+        self.gemini_model = (
+            (gemini_model if gemini_model is not None else settings.GEMINI_MODEL)
+            or "gemini-3.6-flash"
+        )
         self.default_temp = settings.GROQ_TEMPERATURE
+        self._client_lock = threading.RLock()
+        self._client: Optional[httpx.Client] = http_client
+        self._owns_client: bool = http_client is None
+
+    def _get_client(self) -> httpx.Client:
+        """Return a thread-safe pooled httpx.Client reused across LLM requests."""
+        with self._client_lock:
+            if self._client is None:
+                self._client = httpx.Client(timeout=self._TIMEOUT_SECONDS)
+                self._owns_client = True
+            elif self._client.is_closed:
+                if self._owns_client:
+                    self._client = httpx.Client(timeout=self._TIMEOUT_SECONDS)
+                else:
+                    raise LLMConfigurationError(
+                        "[LLMClient] Injected http_client is closed.",
+                        provider=self.provider,
+                    )
+            return self._client
+
+    def close(self) -> None:
+        """Close the internally managed pooled httpx.Client, if owned by this instance."""
+        with self._client_lock:
+            if self._client is not None and self._owns_client and not self._client.is_closed:
+                self._client.close()
+            if self._owns_client:
+                self._client = None
+
+    def _resolve_provider_config(self) -> Tuple[str, str, str]:
+        """Validate active provider and API key, returning (provider, api_key, model)."""
+        provider = (self.provider or "").strip().lower()
+        if provider == "groq":
+            api_key = (self.groq_api_key or "").strip()
+            if not api_key:
+                raise LLMConfigurationError(
+                    "[LLMClient] GROQ_API_KEY is not configured.",
+                    provider="groq",
+                )
+            model = (self.groq_model or "").strip() or "qwen/qwen3.8-27b"
+            return "groq", api_key, model
+
+        if provider == "gemini":
+            api_key = (self.gemini_api_key or "").strip()
+            if not api_key:
+                raise LLMConfigurationError(
+                    "[LLMClient] GEMINI_API_KEY is not configured.",
+                    provider="gemini",
+                )
+            model = (self.gemini_model or "").strip() or "gemini-3.6-flash"
+            return "gemini", api_key, model
+
+        raise LLMConfigurationError(
+            f"[LLMClient] Unsupported LLM_PROVIDER '{self.provider}'. "
+            "Supported providers: 'groq', 'gemini'.",
+            provider=provider or "unknown",
+        )
 
     @traceable(
         run_type="llm",
@@ -52,39 +206,18 @@ class LLMClient:
         temperature: Optional[float] = None,
     ) -> str:
         """Generate text completion using the configured LLM provider."""
+        provider, _, configured_model = self._resolve_provider_config()
         temp = self.default_temp if temperature is None else temperature
-        configured_model = self.gemini_model if self.provider == "gemini" else self.groq_model
         attach_llm_trace_metadata(
-            provider=self.provider,
+            provider=provider,
             model=configured_model,
             temperature=temp,
             json_mode=json_mode,
         )
 
-        # Try Groq if selected and configured
-        if self.provider == "groq" and self.groq_api_key:
-            try:
-                return self._call_groq(prompt, system_prompt, json_mode, temp)
-            except Exception as e:
-                logger.warning(f"[LLMClient] Groq call failed ({e}). Using offline mock fallback.")
-                return self._generate_mock(prompt, system_prompt, json_mode)
-
-        # Try Gemini ONLY if explicitly selected as provider
-        if self.provider == "gemini" and self.gemini_api_key:
-            try:
-                return self._call_gemini(prompt, system_prompt, json_mode, temp)
-            except Exception as e:
-                logger.warning(f"[LLMClient] Gemini call failed ({e}). Using offline mock fallback.")
-                return self._generate_mock(prompt, system_prompt, json_mode)
-
-        # Offline deterministic mock fallback
-        attach_llm_trace_metadata(
-            provider="mock",
-            model="deterministic-mock",
-            temperature=temp,
-            json_mode=json_mode,
-        )
-        return self._generate_mock(prompt, system_prompt, json_mode)
+        if provider == "groq":
+            return self._call_groq(prompt, system_prompt, json_mode, temp)
+        return self._call_gemini(prompt, system_prompt, json_mode, temp)
 
     @traceable(
         run_type="llm",
@@ -100,111 +233,87 @@ class LLMClient:
         temperature: Optional[float] = None,
     ) -> Iterator[str]:
         """Yield generated text incrementally from the configured provider."""
+        provider, _, configured_model = self._resolve_provider_config()
         temp = self.default_temp if temperature is None else temperature
-        configured_model = self.gemini_model if self.provider == "gemini" else self.groq_model
         attach_llm_trace_metadata(
-            provider=self.provider,
+            provider=provider,
             model=configured_model,
             temperature=temp,
             json_mode=json_mode,
         )
-        emitted = False
+        return self._stream_provider(provider, prompt, system_prompt, json_mode, temp)
 
-        if self.provider == "groq" and self.groq_api_key:
-            try:
-                for token in self._stream_groq(prompt, system_prompt, json_mode, temp):
-                    emitted = True
-                    yield token
-                return
-            except Exception as e:
-                if emitted:
-                    raise
-                logger.warning(f"[LLMClient] Groq stream failed ({e}). Using offline mock fallback.")
-
-        if self.provider == "gemini" and self.gemini_api_key:
-            try:
-                for token in self._stream_gemini(prompt, system_prompt, json_mode, temp):
-                    emitted = True
-                    yield token
-                return
-            except Exception as e:
-                if emitted:
-                    raise
-                logger.warning(f"[LLMClient] Gemini stream failed ({e}). Using offline mock fallback.")
-
-        attach_llm_trace_metadata(
-            provider="mock",
-            model="deterministic-mock",
-            temperature=temp,
-            json_mode=json_mode,
-        )
-        mock_text = self._generate_mock(prompt, system_prompt, json_mode)
-        yield from re.findall(r"\S+\s*", mock_text)
-
-    def _stream_groq(
+    def _stream_provider(
         self,
+        provider: str,
         prompt: str,
         system_prompt: Optional[str],
         json_mode: bool,
         temperature: float,
     ) -> Iterator[str]:
-        """Stream content deltas from the Groq OpenAI-compatible endpoint."""
-        messages = []
+        """Dispatch streaming inference to the validated provider."""
+        if provider == "groq":
+            yield from self._stream_groq(prompt, system_prompt, json_mode, temperature)
+            return
+        yield from self._stream_gemini(prompt, system_prompt, json_mode, temperature)
+
+    def _build_groq_request(
+        self,
+        prompt: str,
+        system_prompt: Optional[str],
+        json_mode: bool,
+        temperature: float,
+        stream: bool,
+    ) -> Tuple[str, Dict[str, str], Dict[str, Any], str]:
+        """Build model name, auth headers, JSON payload, and secret for Groq requests."""
+        api_key = (self.groq_api_key or "").strip()
+        if not api_key:
+            raise LLMConfigurationError(
+                "[LLMClient] GROQ_API_KEY is not configured.",
+                provider="groq",
+            )
+        target_model = (self.groq_model or "").strip() or "qwen/qwen3.8-27b"
+
+        messages: List[Dict[str, str]] = []
         if system_prompt:
             messages.append({"role": "system", "content": system_prompt})
         messages.append({"role": "user", "content": prompt})
 
         payload: Dict[str, Any] = {
-            "model": self.groq_model or "qwen/qwen3.8-27b",
+            "model": target_model,
             "messages": messages,
             "temperature": temperature,
-            "stream": True,
         }
+        if stream:
+            payload["stream"] = True
         if json_mode:
             payload["response_format"] = {"type": "json_object"}
 
         headers = {
-            "Authorization": f"Bearer {(self.groq_api_key or '').strip()}",
+            "Authorization": f"Bearer {api_key}",
             "Content-Type": "application/json",
         }
-        url = "https://api.groq.com/openai/v1/chat/completions"
-        with httpx.Client(timeout=45.0) as client:
-            with client.stream("POST", url, headers=headers, json=payload) as response:
-                response.raise_for_status()
-                for line in response.iter_lines():
-                    if not line.startswith("data:"):
-                        continue
-                    data = line[5:].strip()
-                    if data == "[DONE]":
-                        break
-                    if not data:
-                        continue
-                    chunk = json.loads(data)
-                    usage = chunk.get("usage") or (chunk.get("x_groq") or {}).get("usage")
-                    if isinstance(usage, dict):
-                        attach_llm_trace_metadata(
-                            provider="groq",
-                            model=self.groq_model or "qwen/qwen3.8-27b",
-                            temperature=temperature,
-                            json_mode=json_mode,
-                            usage=usage,
-                        )
-                    choices = chunk.get("choices", [])
-                    if choices:
-                        token = choices[0].get("delta", {}).get("content") or ""
-                        if token:
-                            yield token
+        return target_model, headers, payload, api_key
 
-    def _stream_gemini(
+    def _build_gemini_request(
         self,
         prompt: str,
         system_prompt: Optional[str],
         json_mode: bool,
         temperature: float,
-    ) -> Iterator[str]:
-        """Stream text parts from the Gemini SSE generation endpoint."""
-        models_to_try = [self.gemini_model, "gemini-3.6-flash", "gemini-flash-latest", "gemini-1.5-flash"]
-        models_to_try = list(dict.fromkeys(model for model in models_to_try if model))
+    ) -> Tuple[List[str], Dict[str, str], Dict[str, Any], str]:
+        """Build candidate model list, headers, JSON payload, and secret for Gemini."""
+        api_key = (self.gemini_api_key or "").strip()
+        if not api_key:
+            raise LLMConfigurationError(
+                "[LLMClient] GEMINI_API_KEY is not configured.",
+                provider="gemini",
+            )
+        primary_model = (self.gemini_model or "").strip()
+        models_to_try = list(
+            dict.fromkeys(m for m in (primary_model, *self._GEMINI_FALLBACK_MODELS) if m)
+        )
+
         payload: Dict[str, Any] = {
             "contents": [{"parts": [{"text": prompt}]}],
             "generationConfig": {"temperature": temperature},
@@ -215,42 +324,406 @@ class LLMClient:
             payload["generationConfig"]["responseMimeType"] = "application/json"
 
         headers = {
-            "x-goog-api-key": (self.gemini_api_key or "").strip(),
+            "x-goog-api-key": api_key,
             "Content-Type": "application/json",
         }
-        with httpx.Client(timeout=45.0) as client:
-            for model_name in models_to_try:
-                url = f"https://generativelanguage.googleapis.com/v1beta/models/{model_name}:streamGenerateContent?alt=sse"
-                with client.stream("POST", url, headers=headers, json=payload) as response:
-                    if response.status_code == 404:
-                        continue
-                    response.raise_for_status()
-                    for line in response.iter_lines():
-                        if not line.startswith("data:"):
-                            continue
-                        data = line[5:].strip()
-                        if not data:
-                            continue
-                        chunk = json.loads(data)
-                        usage_meta = chunk.get("usageMetadata")
-                        if isinstance(usage_meta, dict):
-                            attach_llm_trace_metadata(
-                                provider="gemini",
-                                model=model_name,
-                                temperature=temperature,
-                                json_mode=json_mode,
-                                usage=usage_meta,
-                            )
-                        candidates = chunk.get("candidates", [])
-                        if candidates:
-                            parts = candidates[0].get("content", {}).get("parts", [])
-                            for part in parts:
-                                token = part.get("text", "")
-                                if token:
-                                    yield token
-                    return
+        return models_to_try, headers, payload, api_key
 
-        raise RuntimeError("All Gemini streaming model attempts failed.")
+    def _read_error_body(self, response: httpx.Response, secret: str) -> str:
+        """Safely read and sanitize an error HTTP response body."""
+        try:
+            response.read()
+            raw_text = response.text
+        except Exception as err:
+            raw_text = str(err)
+        return _sanitize_error_detail(raw_text, secrets=[secret])
+
+    def _post_json_with_retries(
+        self,
+        *,
+        provider: str,
+        model: str,
+        url: str,
+        headers: Dict[str, str],
+        payload: Dict[str, Any],
+        secret: str,
+        allow_404: bool = False,
+    ) -> Dict[str, Any]:
+        """Execute a POST JSON request with bounded retries on transient errors."""
+        client = self._get_client()
+
+        for attempt in range(self._MAX_ATTEMPTS):
+            try:
+                response = client.post(url, headers=headers, json=payload)
+            except (httpx.TimeoutException, httpx.TransportError) as err:
+                safe_msg = _sanitize_error_detail(str(err), secrets=[secret])
+                if attempt < self._MAX_ATTEMPTS - 1:
+                    delay = _compute_retry_delay(attempt, max_delay=self._MAX_RETRY_DELAY)
+                    logger.warning(
+                        "[LLMClient] %s (%s) transient error (%s); retrying in %.2fs (attempt %d/%d).",
+                        provider,
+                        model,
+                        safe_msg,
+                        delay,
+                        attempt + 1,
+                        self._MAX_ATTEMPTS,
+                    )
+                    time.sleep(delay)
+                    continue
+                raise LLMProviderError(
+                    f"{provider.capitalize()} {model} request failed: {safe_msg}",
+                    provider=provider,
+                    status_code=None,
+                    retryable=True,
+                ) from err
+            except httpx.HTTPError as err:
+                safe_msg = _sanitize_error_detail(str(err), secrets=[secret])
+                raise LLMProviderError(
+                    f"{provider.capitalize()} {model} HTTP client error: {safe_msg}",
+                    provider=provider,
+                    status_code=None,
+                    retryable=False,
+                ) from err
+
+            if 200 <= response.status_code < 300:
+                try:
+                    data = response.json()
+                except ValueError as err:
+                    detail = _sanitize_error_detail(response.text, secrets=[secret])
+                    raise LLMProviderError(
+                        f"{provider.capitalize()} {model} returned malformed JSON: {detail}",
+                        provider=provider,
+                        status_code=response.status_code,
+                        retryable=False,
+                    ) from err
+                if not isinstance(data, dict):
+                    raise LLMProviderError(
+                        f"{provider.capitalize()} {model} returned unexpected JSON payload.",
+                        provider=provider,
+                        status_code=response.status_code,
+                        retryable=False,
+                    )
+                return data
+
+            detail = self._read_error_body(response, secret)
+            if allow_404 and response.status_code == 404:
+                logger.warning(
+                    "[LLMClient] %s model '%s' returned HTTP 404: %s",
+                    provider,
+                    model,
+                    detail,
+                )
+                raise _ModelNotFoundError(detail)
+
+            is_retryable = response.status_code in self._RETRYABLE_STATUS
+            if is_retryable and attempt < self._MAX_ATTEMPTS - 1:
+                delay = _compute_retry_delay(attempt, response, max_delay=self._MAX_RETRY_DELAY)
+                logger.warning(
+                    "[LLMClient] %s (%s) HTTP %s; retrying in %.2fs (attempt %d/%d).",
+                    provider,
+                    model,
+                    response.status_code,
+                    delay,
+                    attempt + 1,
+                    self._MAX_ATTEMPTS,
+                )
+                time.sleep(delay)
+                continue
+
+            logger.warning(
+                "[LLMClient] %s (%s) failed with HTTP %s: %s",
+                provider,
+                model,
+                response.status_code,
+                detail,
+            )
+            raise LLMProviderError(
+                f"{provider.capitalize()} {model} HTTP {response.status_code}: {detail}",
+                provider=provider,
+                status_code=response.status_code,
+                retryable=is_retryable,
+            )
+
+        raise LLMProviderError(
+            f"{provider.capitalize()} {model} request exhausted retry attempts.",
+            provider=provider,
+            status_code=None,
+            retryable=True,
+        )
+
+    def _stream_sse_with_retries(
+        self,
+        *,
+        provider: str,
+        model: str,
+        url: str,
+        headers: Dict[str, str],
+        payload: Dict[str, Any],
+        secret: str,
+        parse_chunk: Callable[[Dict[str, Any]], Iterator[str]],
+        allow_404: bool = False,
+    ) -> Iterator[str]:
+        """Stream SSE chunks with retries strictly before the first emitted token."""
+        client = self._get_client()
+        emitted = False
+        has_non_whitespace = False
+
+        for attempt in range(self._MAX_ATTEMPTS):
+            retry_delay: Optional[float] = None
+            try:
+                with client.stream("POST", url, headers=headers, json=payload) as response:
+                    if allow_404 and response.status_code == 404:
+                        detail = self._read_error_body(response, secret)
+                        logger.warning(
+                            "[LLMClient] %s streaming model '%s' returned HTTP 404: %s",
+                            provider,
+                            model,
+                            detail,
+                        )
+                        raise _ModelNotFoundError(detail)
+
+                    if not (200 <= response.status_code < 300):
+                        detail = self._read_error_body(response, secret)
+                        is_retryable = response.status_code in self._RETRYABLE_STATUS
+                        if is_retryable and attempt < self._MAX_ATTEMPTS - 1:
+                            retry_delay = _compute_retry_delay(
+                                attempt, response, max_delay=self._MAX_RETRY_DELAY
+                            )
+                            logger.warning(
+                                "[LLMClient] %s (%s) stream HTTP %s; retrying in %.2fs (attempt %d/%d).",
+                                provider,
+                                model,
+                                response.status_code,
+                                retry_delay,
+                                attempt + 1,
+                                self._MAX_ATTEMPTS,
+                            )
+                        else:
+                            logger.warning(
+                                "[LLMClient] %s (%s) stream failed with HTTP %s: %s",
+                                provider,
+                                model,
+                                response.status_code,
+                                detail,
+                            )
+                            raise LLMProviderError(
+                                f"{provider.capitalize()} {model} HTTP {response.status_code}: {detail}",
+                                provider=provider,
+                                status_code=response.status_code,
+                                retryable=is_retryable,
+                            )
+                    else:
+                        for line in response.iter_lines():
+                            if not line.startswith("data:"):
+                                continue
+                            data = line[5:].strip()
+                            if data == "[DONE]":
+                                break
+                            if not data:
+                                continue
+
+                            try:
+                                chunk = json.loads(data)
+                            except ValueError as err:
+                                raise LLMProviderError(
+                                    f"{provider.capitalize()} {model} stream emitted malformed JSON.",
+                                    provider=provider,
+                                    status_code=response.status_code,
+                                    retryable=False,
+                                ) from err
+
+                            if not isinstance(chunk, dict):
+                                raise LLMProviderError(
+                                    f"{provider.capitalize()} {model} stream emitted unexpected JSON payload.",
+                                    provider=provider,
+                                    status_code=response.status_code,
+                                    retryable=False,
+                                )
+
+                            if chunk.get("error"):
+                                err_detail = _sanitize_error_detail(
+                                    json.dumps(chunk["error"]),
+                                    secrets=[secret],
+                                )
+                                raise LLMProviderError(
+                                    f"{provider.capitalize()} {model} stream error: {err_detail}",
+                                    provider=provider,
+                                    status_code=response.status_code,
+                                    retryable=False,
+                                )
+
+                            for token in parse_chunk(chunk):
+                                if token:
+                                    emitted = True
+                                    if token.strip():
+                                        has_non_whitespace = True
+                                    yield token
+
+                        if not emitted or not has_non_whitespace:
+                            raise LLMProviderError(
+                                f"{provider.capitalize()} {model} returned an empty stream.",
+                                provider=provider,
+                                status_code=response.status_code,
+                                retryable=False,
+                            )
+                        return
+            except (httpx.TimeoutException, httpx.TransportError) as err:
+                safe_msg = _sanitize_error_detail(str(err), secrets=[secret])
+                if not emitted and attempt < self._MAX_ATTEMPTS - 1:
+                    delay = _compute_retry_delay(attempt, max_delay=self._MAX_RETRY_DELAY)
+                    logger.warning(
+                        "[LLMClient] %s (%s) stream error (%s); retrying in %.2fs (attempt %d/%d).",
+                        provider,
+                        model,
+                        safe_msg,
+                        delay,
+                        attempt + 1,
+                        self._MAX_ATTEMPTS,
+                    )
+                    time.sleep(delay)
+                    continue
+                raise LLMProviderError(
+                    f"{provider.capitalize()} {model} stream request failed: {safe_msg}",
+                    provider=provider,
+                    status_code=None,
+                    retryable=True,
+                ) from err
+            except (httpx.HTTPError, httpx.StreamError) as err:
+                safe_msg = _sanitize_error_detail(str(err), secrets=[secret])
+                raise LLMProviderError(
+                    f"{provider.capitalize()} {model} stream client error: {safe_msg}",
+                    provider=provider,
+                    status_code=None,
+                    retryable=False,
+                ) from err
+
+            if retry_delay is not None:
+                time.sleep(retry_delay)
+                continue
+
+    def _extract_groq_stream_tokens(
+        self,
+        chunk: Dict[str, Any],
+        *,
+        model_name: str,
+        temperature: float,
+        json_mode: bool,
+    ) -> Iterator[str]:
+        """Extract trace usage and delta text tokens from a Groq SSE payload."""
+        usage = chunk.get("usage") or (chunk.get("x_groq") or {}).get("usage")
+        if isinstance(usage, dict):
+            attach_llm_trace_metadata(
+                provider="groq",
+                model=model_name,
+                temperature=temperature,
+                json_mode=json_mode,
+                usage=usage,
+            )
+        choices = chunk.get("choices") or []
+        if isinstance(choices, list) and choices and isinstance(choices[0], dict):
+            delta = choices[0].get("delta") or {}
+            if isinstance(delta, dict):
+                token = delta.get("content") or ""
+                if token:
+                    yield token
+
+    def _extract_gemini_stream_tokens(
+        self,
+        chunk: Dict[str, Any],
+        *,
+        model_name: str,
+        temperature: float,
+        json_mode: bool,
+    ) -> Iterator[str]:
+        """Extract trace usage and text parts from a Gemini SSE payload."""
+        usage_meta = chunk.get("usageMetadata")
+        if isinstance(usage_meta, dict):
+            attach_llm_trace_metadata(
+                provider="gemini",
+                model=model_name,
+                temperature=temperature,
+                json_mode=json_mode,
+                usage=usage_meta,
+            )
+        candidates = chunk.get("candidates") or []
+        if isinstance(candidates, list) and candidates and isinstance(candidates[0], dict):
+            content = candidates[0].get("content") or {}
+            parts = content.get("parts") or [] if isinstance(content, dict) else []
+            if isinstance(parts, list):
+                for part in parts:
+                    if isinstance(part, dict):
+                        token = part.get("text") or ""
+                        if token:
+                            yield token
+
+    def _stream_groq(
+        self,
+        prompt: str,
+        system_prompt: Optional[str],
+        json_mode: bool,
+        temperature: float,
+    ) -> Iterator[str]:
+        """Stream content deltas from the Groq OpenAI-compatible endpoint."""
+        target_model, headers, payload, api_key = self._build_groq_request(
+            prompt, system_prompt, json_mode, temperature, stream=True
+        )
+        yield from self._stream_sse_with_retries(
+            provider="groq",
+            model=target_model,
+            url=self._GROQ_URL,
+            headers=headers,
+            payload=payload,
+            secret=api_key,
+            parse_chunk=lambda chunk: self._extract_groq_stream_tokens(
+                chunk,
+                model_name=target_model,
+                temperature=temperature,
+                json_mode=json_mode,
+            ),
+            allow_404=False,
+        )
+
+    def _stream_gemini(
+        self,
+        prompt: str,
+        system_prompt: Optional[str],
+        json_mode: bool,
+        temperature: float,
+    ) -> Iterator[str]:
+        """Stream text parts from the Gemini SSE endpoint with HTTP 404 model cascade."""
+        models_to_try, headers, payload, api_key = self._build_gemini_request(
+            prompt, system_prompt, json_mode, temperature
+        )
+        last_404_detail = ""
+        for model_name in models_to_try:
+            url = f"{self._GEMINI_BASE_URL}/{model_name}:streamGenerateContent?alt=sse"
+            try:
+                yield from self._stream_sse_with_retries(
+                    provider="gemini",
+                    model=model_name,
+                    url=url,
+                    headers=headers,
+                    payload=payload,
+                    secret=api_key,
+                    parse_chunk=lambda chunk, m=model_name: self._extract_gemini_stream_tokens(
+                        chunk,
+                        model_name=m,
+                        temperature=temperature,
+                        json_mode=json_mode,
+                    ),
+                    allow_404=True,
+                )
+                return
+            except _ModelNotFoundError as err:
+                last_404_detail = str(err)
+                continue
+
+        raise LLMProviderError(
+            f"All Gemini streaming model attempts failed (HTTP 404): {last_404_detail}",
+            provider="gemini",
+            status_code=404,
+            retryable=False,
+        )
 
     def _call_groq(
         self,
@@ -259,45 +732,46 @@ class LLMClient:
         json_mode: bool,
         temperature: float,
     ) -> str:
-        """Call Groq OpenAI-compatible chat completions REST endpoint exclusively with qwen/qwen3.8-27b."""
-        api_key = (self.groq_api_key or "").strip()
-        url = "https://api.groq.com/openai/v1/chat/completions"
-        headers = {
-            "Authorization": f"Bearer {api_key}",
-            "Content-Type": "application/json",
-        }
+        """Call Groq OpenAI-compatible chat completions REST endpoint."""
+        target_model, headers, payload, api_key = self._build_groq_request(
+            prompt, system_prompt, json_mode, temperature, stream=False
+        )
+        data = self._post_json_with_retries(
+            provider="groq",
+            model=target_model,
+            url=self._GROQ_URL,
+            headers=headers,
+            payload=payload,
+            secret=api_key,
+            allow_404=False,
+        )
 
-        messages = []
-        if system_prompt:
-            messages.append({"role": "system", "content": system_prompt})
-        messages.append({"role": "user", "content": prompt})
+        choices = data.get("choices")
+        if not isinstance(choices, list) or not choices or not isinstance(choices[0], dict):
+            raise LLMProviderError(
+                f"Groq {target_model} returned no completion choices.",
+                provider="groq",
+                status_code=200,
+                retryable=False,
+            )
+        message = choices[0].get("message")
+        content = message.get("content") if isinstance(message, dict) else None
+        if not isinstance(content, str) or not content.strip():
+            raise LLMProviderError(
+                f"Groq {target_model} returned empty response content.",
+                provider="groq",
+                status_code=200,
+                retryable=False,
+            )
 
-        # Exclusively route all Groq requests to qwen/qwen3.8-27b
-        target_model = self.groq_model or "qwen/qwen3.8-27b"
-
-        payload: Dict[str, Any] = {
-            "model": target_model,
-            "messages": messages,
-            "temperature": temperature,
-        }
-        if json_mode:
-            payload["response_format"] = {"type": "json_object"}
-
-        with httpx.Client(timeout=45.0) as client:
-            resp = client.post(url, headers=headers, json=payload)
-            if resp.status_code == 200:
-                data = resp.json()
-                attach_llm_trace_metadata(
-                    provider="groq",
-                    model=target_model,
-                    temperature=temperature,
-                    json_mode=json_mode,
-                    usage=data.get("usage"),
-                )
-                return data["choices"][0]["message"]["content"].strip()
-            else:
-                print(f"[LLMClient] Groq error ({target_model}) HTTP {resp.status_code}: {resp.text}")
-                raise RuntimeError(f"Groq {target_model} HTTP {resp.status_code}: {resp.text}")
+        attach_llm_trace_metadata(
+            provider="groq",
+            model=target_model,
+            temperature=temperature,
+            json_mode=json_mode,
+            usage=data.get("usage"),
+        )
+        return content.strip()
 
     def _call_gemini(
         self,
@@ -306,178 +780,69 @@ class LLMClient:
         json_mode: bool,
         temperature: float,
     ) -> str:
-        """Call Google Gemini REST endpoint with model fallback."""
-        api_key = (self.gemini_api_key or "").strip()
-        models_to_try = [self.gemini_model, "gemini-3.6-flash", "gemini-flash-latest", "gemini-1.5-flash"]
-        models_to_try = list(dict.fromkeys(m for m in models_to_try if m))
-
-        last_err = None
-        headers = {
-            "x-goog-api-key": api_key,
-            "Content-Type": "application/json",
-        }
+        """Call Google Gemini REST endpoint with HTTP 404 model fallback cascade."""
+        models_to_try, headers, payload, api_key = self._build_gemini_request(
+            prompt, system_prompt, json_mode, temperature
+        )
+        last_404_detail = ""
         for model_name in models_to_try:
-            url = f"https://generativelanguage.googleapis.com/v1beta/models/{model_name}:generateContent"
-
-            payload: Dict[str, Any] = {
-                "contents": [{"parts": [{"text": prompt}]}],
-                "generationConfig": {
-                    "temperature": temperature,
-                },
-            }
-            if system_prompt:
-                payload["system_instruction"] = {"parts": [{"text": system_prompt}]}
-            if json_mode:
-                payload["generationConfig"]["responseMimeType"] = "application/json"
-
+            url = f"{self._GEMINI_BASE_URL}/{model_name}:generateContent"
             try:
-                with httpx.Client(timeout=45.0) as client:
-                    resp = client.post(url, headers=headers, json=payload)
-                    if resp.status_code == 200:
-                        data = resp.json()
-                        attach_llm_trace_metadata(
-                            provider="gemini",
-                            model=model_name,
-                            temperature=temperature,
-                            json_mode=json_mode,
-                            usage=data.get("usageMetadata"),
-                        )
-                        candidates = data.get("candidates", [])
-                        if candidates:
-                            parts = candidates[0].get("content", {}).get("parts", [])
-                            if parts:
-                                return parts[0].get("text", "").strip()
-                        raise RuntimeError("No candidate text returned by Gemini API.")
-                    else:
-                        print(f"[LLMClient] Gemini error ({model_name}) HTTP {resp.status_code}: {resp.text}")
-                        last_err = f"Gemini {model_name} HTTP {resp.status_code}: {resp.text}"
-                        if resp.status_code != 404:
-                            break
-            except Exception as e:
-                last_err = str(e)
+                data = self._post_json_with_retries(
+                    provider="gemini",
+                    model=model_name,
+                    url=url,
+                    headers=headers,
+                    payload=payload,
+                    secret=api_key,
+                    allow_404=True,
+                )
+            except _ModelNotFoundError as err:
+                last_404_detail = str(err)
+                continue
 
-        raise RuntimeError(last_err or "All Gemini model attempts failed.")
+            candidates = data.get("candidates")
+            if not isinstance(candidates, list) or not candidates or not isinstance(candidates[0], dict):
+                raise LLMProviderError(
+                    f"Gemini {model_name} returned no candidates.",
+                    provider="gemini",
+                    status_code=200,
+                    retryable=False,
+                )
+            content = candidates[0].get("content")
+            parts = content.get("parts") if isinstance(content, dict) else None
+            if not isinstance(parts, list) or not parts:
+                raise LLMProviderError(
+                    f"Gemini {model_name} returned no candidate content parts.",
+                    provider="gemini",
+                    status_code=200,
+                    retryable=False,
+                )
+            text = "".join(
+                p.get("text", "")
+                for p in parts
+                if isinstance(p, dict) and isinstance(p.get("text"), str)
+            ).strip()
+            if not text:
+                raise LLMProviderError(
+                    f"Gemini {model_name} returned empty candidate text.",
+                    provider="gemini",
+                    status_code=200,
+                    retryable=False,
+                )
 
-    def _generate_mock(
-        self,
-        prompt: str,
-        system_prompt: Optional[str],
-        json_mode: bool,
-    ) -> str:
-        """Deterministic fallback when external LLM calls fail or keys are invalid."""
-        # 0. Triage / Intent Classification (JSON Mode)
-        if json_mode and "query router" in (system_prompt or "").lower():
-            q_match = re.search(r"User Query:\s*(.+?)(?:\n|$)", prompt)
-            q_text = (q_match.group(1).lower() if q_match else prompt.lower()).strip()
-            direct_triggers = ["hi", "hello", "hey", "good morning", "good evening", "who are you", "what can you do", "help", "how are you"]
-            is_direct = any(re.search(rf"\b{re.escape(t)}\b", q_text) for t in direct_triggers)
-            if is_direct or len(q_text.split()) <= 2 and ("hi" in q_text or "hello" in q_text):
-                return json.dumps({
-                    "intent": "direct",
-                    "reason": f"Conversational greeting or general capabilities query: '{q_text}'"
-                })
-            return json.dumps({
-                "intent": "retrieval",
-                "reason": f"Factual or domain-specific query requiring indexed document context: '{q_text}'"
-            })
-
-        # 1. JSON Mode (Grade Node)
-        if json_mode:
-            if "[No document excerpts available]" in prompt or "irrelevant_test_marker" in prompt:
-                return json.dumps({
-                    "is_relevant": False,
-                    "confidence": 0.15,
-                    "reason": "No document excerpts retrieved for this query."
-                })
-
-
-            q_match = re.search(r"Question:\s*(.+?)\n", prompt, re.DOTALL)
-            question_text = q_match.group(1).lower() if q_match else ""
-            query_words = [w for w in re.findall(r"\w+", question_text) if len(w) > 2]
-
-            # Parse excerpts to check for real keyword relevance
-            excerpts = prompt.split("--- [Excerpt")
-            relevant_count = 0
-            for exc in excerpts[1:]:
-                exc_lower = exc.lower()
-                matches = sum(1 for w in query_words if w in exc_lower)
-                if matches > 0:
-                    relevant_count += 1
-
-            if relevant_count > 0:
-                score = min(0.95, 0.60 + 0.10 * relevant_count)
-                return json.dumps({
-                    "is_relevant": True,
-                    "confidence": round(score, 2),
-                    "reason": f"Found {relevant_count} retrieved excerpt(s) referencing query terms ({', '.join(query_words[:3])})."
-                })
-            else:
-                return json.dumps({
-                    "is_relevant": False,
-                    "confidence": 0.35,
-                    "reason": "Retrieved chunks do not contain keywords from the user question."
-                })
-
-        # 2. Query Rewriter Prompt
-        if "rephrase the user's question" in (system_prompt or "").lower():
-            q_match = re.search(r"Original Question:\s*(.+?)\n", prompt)
-            orig_q = q_match.group(1) if q_match else prompt
-            cleaned = re.sub(r"(?i)\b(what is|what are|how does|can you tell me|please explain|tell me about)\b", "", orig_q)
-            cleaned = re.sub(r"[^\w\s]", "", cleaned).strip()
-            return f"{cleaned} architecture specifications"
-
-        # 2.5 Direct Conversational Response Generation
-        if "conversational greetings" in (system_prompt or "").lower():
-            return (
-                "Hello! I am your Enterprise Knowledge Assistant. "
-                "I can explain system architectures, extract facts with citations, and summarize technical topics from your indexed documents. "
-                "How can I help you today?"
+            attach_llm_trace_metadata(
+                provider="gemini",
+                model=model_name,
+                temperature=temperature,
+                json_mode=json_mode,
+                usage=data.get("usageMetadata"),
             )
+            return text
 
-        # 3. Grounded Answer Generation
-
-        q_match = re.search(r"Question:\s*(.+?)\n\nContext Excerpts:", prompt, re.DOTALL)
-        question_text = q_match.group(1).strip() if q_match else "your question"
-        query_words = [w.lower() for w in re.findall(r"\w+", question_text) if len(w) > 3]
-
-        # Extract all excerpts with their source and page
-        pattern = r"--- \[Excerpt \d+\] Source: ([^|]+) \| Page\(s\): ([^|]+) \| [^\n]+ ---\n(.*?)(?=\n\n--- \[Excerpt|\Z)"
-        matches = list(re.finditer(pattern, prompt, re.DOTALL))
-
-        matched_sentences = []
-        for m in matches:
-            src = m.group(1).strip()
-            page = m.group(2).strip()
-            text = m.group(3).strip()
-
-            # Split chunk into sentences
-            sentences = [s.strip() for s in re.split(r"(?<=[.!?])\s+", text) if len(s.strip()) > 20]
-            for s in sentences:
-                s_lower = s.lower()
-                hits = sum(1 for qw in query_words if qw in s_lower)
-                if hits > 0:
-                    matched_sentences.append((hits, s, src, page))
-
-        # Sort by relevance hits
-        matched_sentences.sort(key=lambda x: x[0], reverse=True)
-
-        if matched_sentences:
-            top_sentences = matched_sentences[:3]
-            synthesis_parts = []
-            for _, sent, src, page in top_sentences:
-                synthesis_parts.append(f"{sent} [{src} [p. {page}]]")
-            return " ".join(synthesis_parts)
-
-        # If no sentences contain the query keywords, report accurately from the top chunk
-        if matches:
-            first_match = matches[0]
-            first_src = first_match.group(1).strip()
-            first_page = first_match.group(2).strip()
-            first_text = first_match.group(3).strip()
-            first_snippet = first_text[:300].replace("\n", " ") + "..."
-            return (
-                f"The indexed excerpts from {first_src} [p. {first_page}] do not directly discuss or answer '{question_text}'. "
-                f"Retrieved passage excerpt: \"{first_snippet}\""
-            )
-
-        return f"No relevant content found in the indexed documents to answer '{question_text}'."
+        raise LLMProviderError(
+            f"All Gemini model attempts failed (HTTP 404): {last_404_detail}",
+            provider="gemini",
+            status_code=404,
+            retryable=False,
+        )

@@ -195,7 +195,7 @@ flowchart TD
 
 1. **Node 00 — `triage_node` ([`src/agent/nodes.py`](src/agent/nodes.py), [`src/agent/prompts.py`](src/agent/prompts.py)):**
    - Calls `LLMClient.generate(json_mode=True)` with `TRIAGE_SYSTEM_PROMPT`.
-   - Routes `"direct"` only for greetings, small talk, or ANRI capability questions; defaults to `"retrieval"` for all domain/technical queries or on JSON/API error.
+   - Routes `"direct"` only for greetings, small talk, or ANRI capability questions; defaults to `"retrieval"` for domain/technical queries or malformed JSON output, while propagating `LLMError` immediately on provider/configuration failures.
    - `decide_intent_route()` routes `"direct"` → `direct_generate_node` (sets `confidence_score=1.0`, `retrieved_chunks=[]`, skips Qdrant/reranker) or `"retrieval"` → `retrieve_node`.
 
 2. **Node 01 — `retrieve_node` ([`src/agent/nodes.py`](src/agent/nodes.py)):**
@@ -235,7 +235,7 @@ flowchart TD
 | **`JinaEmbedder`** | `POST api.jina.ai/v1/embeddings` (pooled `httpx.Client`) | `45s` timeout; 3 attempts on `429`/`5xx`/transport errors | Raises `ValueError` / `RuntimeError` immediately (no mock vectors) |
 | **`JinaReranker`** | `POST api.jina.ai/v1/rerank` (pooled `httpx.Client`) | `45s` timeout; 3 attempts on `429`/`5xx`/transport errors | Raises unless `ALLOW_MOCK_FALLBACK=True`; `rerank_node` falls back to top-K dense results |
 | **`VLMVisionCaptioner`** | `POST api.jina.ai/v1/chat/completions` (`jina-ocr-v1`, `jina-vlm`) | `45s` timeout; 3 attempts on `429`/`5xx`/transport errors | Raises unless `ALLOW_MOCK_FALLBACK=True`; per-page OCR loop logs page failure & continues |
-| **`LLMClient`** | Groq (`api.groq.com/openai/v1/chat/completions`) or Gemini (`generativelanguage.googleapis.com`) | `45s` timeout per request; Gemini cascades across fallback model names on `404` | Falls back to `_generate_mock()` if key is absent or provider request fails |
+| **`LLMClient`** | Groq (`api.groq.com/openai/v1/chat/completions`) or Gemini (`generativelanguage.googleapis.com`) (pooled `httpx.Client`) | `45s` timeout; 3 attempts on `429`/`5xx`/transport errors (`Retry-After` capped at `5s`); Gemini cascades across model names strictly on `404` | Fails loudly with `LLMConfigurationError` (missing key/invalid provider) or `LLMProviderError` (no mock fallback; never retries mid-stream after tokens emit) |
 | **`QdrantVectorStore`** | Local disk (`qdrant_data`) or Qdrant Cloud (`QDRANT_URL`) | Thread-safe singleton (`threading.RLock`) | Raises `ValueError` on collection vector-dimension mismatch |
 
 ---
@@ -253,8 +253,8 @@ FastAPI ([`src/dashboard/server.py`](src/dashboard/server.py)) mounts static SPA
 | `POST /api/ingest` | Index / re-index file in `data/` | Queues `IngestionPipeline.ingest_file(..., force_reindex=payload.force_reindex)` onto `IngestionJobManager` (`202 Accepted`; optional `?wait=true` blocks until completion). |
 | `GET /api/ingest/jobs` | Background job list | Returns active and recent ingestion jobs (`?active_only=true` supported) for lightweight UI polling. |
 | `GET /api/ingest/jobs/{job_id}` | Single job status | Returns live stage (`deduplicating`/`parsing`/`embedding`/`upserting`), chunk count, and error details for one job. |
-| `POST /api/query` | Synchronous query execution | Collects final `trace` JSON via `_collect_query_trace()` (non-streaming). |
-| `POST /api/query/stream` | Streaming query execution | Streams LangGraph `updates` + `custom` modes over SSE (`data: {"event": "token", ...}`, ending with `{"event": "complete", "trace": ...}` or `{"event": "error", ...}`). |
+| `POST /api/query` | Synchronous query execution | Collects final `trace` JSON via `_collect_query_trace()` (non-streaming); rejects blank questions (`400`) and maps `LLMConfigurationError` (`503`), `429` (`429`), and other `LLMProviderError` (`502`). |
+| `POST /api/query/stream` | Streaming query execution | Streams LangGraph `updates` + `custom` modes over SSE (`data: {"event": "token", ...}`, ending with `{"event": "complete", "trace": ...}` or structured `{"event": "error", "detail": ..., "partial": ...}`). |
 
 **Dashboard SPA ([`src/dashboard/static/app.js`](src/dashboard/static/app.js)):**
 - Polls `/api/stats` and `/api/documents` on load/refresh/ingest.
@@ -280,5 +280,5 @@ FastAPI ([`src/dashboard/server.py`](src/dashboard/server.py)) mounts static SPA
 
 1. **Dense-Only Vector Search:** Retrieval currently uses dense Cosine similarity only; sparse/BM25 hybrid search + RRF is not implemented in `QdrantVectorStore`.
 2. **Aggregate Context Grading:** `grade_node` scores all top-5 chunks as a single JSON array rather than producing per-chunk evidence grades.
-3. **`LLMClient` Fallback Asymmetry:** While `JinaEmbedder` and `GeminiEmbedder` fail fast without mock vectors, `LLMClient` in [`src/agent/llm.py`](src/agent/llm.py) still falls back to `_generate_mock()` if Groq/Gemini calls fail or keys are absent.
+3. **Fail-Loud Embeddings & LLM vs. Optional Retrieval/Vision Fallback:** `LLMClient`, `JinaEmbedder`, and `GeminiEmbedder` always fail loudly without mock fallbacks (`LLMConfigurationError` / `LLMProviderError` / `ValueError`), while `ALLOW_MOCK_FALLBACK` (default `false`) remains scoped solely to `JinaReranker` and `VLMVisionCaptioner` for optional offline testing.
 4. **In-Process Job Queue & Open Localhost Security:** `/api/upload` and `/api/ingest` execute via an in-process single-worker `IngestionJobManager` (ephemeral across server restarts; files remain in `data/`), and FastAPI enables `allow_origins=["*"]` with no API authentication (intended for local workstation use unless hardened before remote exposure).
